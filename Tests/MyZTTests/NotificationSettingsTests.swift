@@ -23,7 +23,8 @@ final class NotificationSettingsTests: XCTestCase {
 
     /// A fresh model over the same preferences, as after an app restart.
     private func makeModel(visible: Bool = true) {
-        model = AppModel(backend: backend, notifier: notifier, preferences: preferences)
+        model = AppModel(backend: backend, notifier: notifier, preferences: preferences,
+                         clipboard: RecordingClipboard())
         model.panelVisible = visible
     }
 
@@ -588,7 +589,8 @@ final class NotificationSettingsTests: XCTestCase {
 
     func testRevokedPermissionAfterOptInPostsNothingAndDoesNotPrompt() async {
         let recorder = RecordingNotifier(state: .notDetermined)
-        model = AppModel(backend: backend, notifier: recorder, preferences: preferences)
+        model = AppModel(backend: backend, notifier: recorder, preferences: preferences,
+                         clipboard: RecordingClipboard())
         await model.toggleNotification(.connected)?.value
         XCTAssertTrue(model.isNotificationEnabled(.connected))
         XCTAssertEqual(recorder.authorizationRequests, 1)

@@ -91,7 +91,8 @@ final class AppModelTests: XCTestCase {
         backend = FakeBackend()
         notifier = FakeNotifier()
         preferences = InMemoryPreferences()
-        model = AppModel(backend: backend, notifier: notifier, preferences: preferences)
+        model = AppModel(backend: backend, notifier: notifier, preferences: preferences,
+                         clipboard: RecordingClipboard())
         model.panelVisible = true // most behavior here is the visible panel; hidden-panel tests flip it
     }
 
@@ -808,7 +809,7 @@ final class AppModelTests: XCTestCase {
         model.execute(tile)
         XCTAssertEqual(model.zoomedTileID, tile.id, "first activation zooms")
         model.execute(tile)
-        XCTAssertEqual(NSPasteboard.general.string(forType: .string), "10.147.19.2")
+        XCTAssertEqual((model.clipboard as? RecordingClipboard)?.last, "10.147.19.2")
         XCTAssertNil(model.zoomedTileID, "copy unzooms")
         XCTAssertEqual(notifier.posts.count, 0, "copy uses the in-panel toast, not system notifications")
         XCTAssertEqual(model.toast, "Address copied")
@@ -823,7 +824,7 @@ final class AppModelTests: XCTestCase {
         let tile = model.visibleTiles.first { $0.title == "10.0.0.0/8 via 10.147.19.1" }!
         model.execute(tile)
         model.execute(tile)
-        XCTAssertEqual(NSPasteboard.general.string(forType: .string), "10.0.0.0/8 via 10.147.19.1")
+        XCTAssertEqual((model.clipboard as? RecordingClipboard)?.last, "10.0.0.0/8 via 10.147.19.1")
         XCTAssertEqual(model.toast, "Route copied")
     }
 
@@ -851,7 +852,8 @@ final class AppModelTests: XCTestCase {
 
     func testSSODedupAndReset() {
         preferences.set(true, forKey: NotificationEvent.authRequired.defaultsKey)
-        model = AppModel(backend: backend, notifier: notifier, preferences: preferences)
+        model = AppModel(backend: backend, notifier: notifier, preferences: preferences,
+                         clipboard: RecordingClipboard())
         let authNW = network(status: "AUTHENTICATION_REQUIRED", authURL: "https://sso.example/login")
         seed(onlineSnapshot(networks: [authNW]))
         XCTAssertEqual(notifier.posts.count, 1)
@@ -1130,13 +1132,13 @@ final class AppModelTests: XCTestCase {
         let nodeTile = model.visibleTiles.first { $0.id == "my-address" }!
         model.execute(nodeTile)
         model.execute(nodeTile)
-        XCTAssertEqual(NSPasteboard.general.string(forType: .string), "8ac7230489")
+        XCTAssertEqual((model.clipboard as? RecordingClipboard)?.last, "8ac7230489")
         XCTAssertEqual(model.toast, "Node address copied")
         model.push(.network(id: "8286ac0e4c123456"))
         let idTile = model.visibleTiles.first { $0.id == "copy-id-8286ac0e4c123456" }!
         model.execute(idTile)
         model.execute(idTile)
-        XCTAssertEqual(NSPasteboard.general.string(forType: .string), "8286ac0e4c123456")
+        XCTAssertEqual((model.clipboard as? RecordingClipboard)?.last, "8286ac0e4c123456")
         XCTAssertEqual(model.toast, "Network ID copied")
         XCTAssertEqual(notifier.posts.count, 0, "copies never post system notifications")
     }
@@ -1145,13 +1147,12 @@ final class AppModelTests: XCTestCase {
 
     func testFirstActivationZoomsWithoutCopy() {
         seed(onlineSnapshot(networks: [network()]))
-        NSPasteboard.general.clearContents()
-        NSPasteboard.general.setString("sentinel", forType: .string)
+        model.clipboard.copy("sentinel")
         let tile = model.visibleTiles.first { $0.id == "my-address" }!
         model.execute(tile)
         XCTAssertEqual(model.zoomedTileID, "my-address")
         XCTAssertEqual(model.selectedIndex, model.visibleTiles.firstIndex { $0.id == "my-address" })
-        XCTAssertEqual(NSPasteboard.general.string(forType: .string), "sentinel",
+        XCTAssertEqual((model.clipboard as? RecordingClipboard)?.last, "sentinel",
                        "first activation never writes the clipboard")
         XCTAssertNil(model.toast)
     }
@@ -1159,14 +1160,13 @@ final class AppModelTests: XCTestCase {
     func testZoomedInfoTileIsViewOnly() {
         seed(onlineSnapshot(networks: [network()]))
         model.push(.network(id: "8286ac0e4c123456"))
-        NSPasteboard.general.clearContents()
-        NSPasteboard.general.setString("sentinel", forType: .string)
+        model.clipboard.copy("sentinel")
         let info = model.visibleTiles.first { $0.id == "eth-8286ac0e4c123456" }!
         model.execute(info)
         XCTAssertEqual(model.zoomedTileID, info.id)
         model.execute(info)
         XCTAssertEqual(model.zoomedTileID, info.id, "read-only tile stays zoomed")
-        XCTAssertEqual(NSPasteboard.general.string(forType: .string), "sentinel")
+        XCTAssertEqual((model.clipboard as? RecordingClipboard)?.last, "sentinel")
         XCTAssertNil(model.toast)
         model.unzoom()
         XCTAssertNil(model.zoomedTileID)
