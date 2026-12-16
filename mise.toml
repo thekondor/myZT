@@ -1,0 +1,28 @@
+[tasks.build]
+description = "Build the release binary"
+run = "swift build -c release"
+
+[tasks.app]
+description = "Assemble myZT.app"
+depends = ["build"]
+run = '''
+set -euo pipefail
+rm -rf myZT.app
+mkdir -p myZT.app/Contents/MacOS myZT.app/Contents/Resources
+cp .build/release/myZT myZT.app/Contents/MacOS/myZT
+cp Resources/Info.plist myZT.app/Contents/Info.plist
+cp Resources/AppIcon.icns myZT.app/Contents/Resources/AppIcon.icns
+/usr/libexec/PlistBuddy -c "Set :CFBundleVersion $(git rev-parse --short HEAD 2>/dev/null || echo dev)" myZT.app/Contents/Info.plist
+codesign --force --deep -s - myZT.app
+'''
+
+[tasks.run]
+description = "Build and open myZT.app (quits a running copy first)"
+depends = ["app"]
+run = '''
+if pgrep -x myZT >/dev/null; then
+  pkill -x myZT
+  for _ in $(seq 1 50); do pgrep -x myZT >/dev/null || break; sleep 0.1; done
+fi
+open myZT.app
+'''

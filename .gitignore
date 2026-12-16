@@ -1,0 +1,32 @@
+.build/
+.swiftpm/
+*.app/
+.DS_Store
+dist/
+
+# Local credentials and ZeroTier state
+authtoken.secret
+identity.secret
+saved_networks.json
+zerotier.port
+zerotier-one.port
+networks.d/
+
+# Signing and notarization credentials
+*.p12
+*.p8
+*.key
+*.pem
+*.mobileprovision
+
+# Local configuration
+.env
+.env.*
+!.env.example
+mise.local.toml
+.mise.local.toml
+
+# Diagnostics
+*.log
+*.crash
+*.ips

@@ -1,0 +1,1083 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 Andrey Sichevoy (aka Andrew Sichevoi)
+
+import AppKit
+import SwiftUI
+
+@MainActor
+final class SelfTest {
+    private let model: AppModel
+    private let panel: PanelController
+    private var failures = 0
+    private let testNetworkID = "1234567890abcdef"
+
+    /// `hermetic` runs everything, including mutations, against the fake service.
+    /// `liveSmoke` only observes the real service and never mutates it.
+    enum Mode {
+        case hermetic(FakeZeroTierService)
+        case liveSmoke
+    }
+
+    private let mode: Mode
+    private var fake: FakeZeroTierService? {
+        if case .hermetic(let fake) = mode { return fake }
+        return nil
+    }
+
+    /// `--background`: no app activation and no key window, so checks that need real focus
+    /// (blur-hide, typing into the real text field) are skipped and typing is applied to the model.
+    private let background: Bool
+
+    init(model: AppModel, panel: PanelController, mode: Mode, background: Bool = false) {
+        self.model = model
+        self.panel = panel
+        self.mode = mode
+        self.background = background
+    }
+
+    private func skip(_ name: String, _ reason: String) {
+        NSLog("SELFTEST SKIP %@ (%@)", name, reason)
+    }
+
+    private func check(_ name: String, _ condition: Bool, _ detail: String = "") {
+        if condition {
+            NSLog("SELFTEST PASS %@", name)
+        } else {
+            failures += 1
+            NSLog("SELFTEST FAIL %@ %@", name, detail)
+        }
+    }
+
+    private func wait(_ name: String, timeout: TimeInterval = 12, _ condition: () -> Bool) async {
+        let start = Date()
+        while Date().timeIntervalSince(start) < timeout {
+            if condition() { break }
+            try? await Task.sleep(nanoseconds: 200_000_000)
+        }
+        check(name, condition())
+    }
+
+    private func renderedPixelCount(_ view: NSView) -> Int {
+        let size = view.bounds.size
+        guard size.width > 0, size.height > 0,
+              let rep = view.bitmapImageRepForCachingDisplay(in: view.bounds) else { return 0 }
+        view.cacheDisplay(in: view.bounds, to: rep)
+        var count = 0
+        for x in stride(from: 0, to: rep.pixelsWide, by: 4) {
+            for y in stride(from: 0, to: rep.pixelsHigh, by: 4) {
+                if let c = rep.colorAt(x: x, y: y), c.alphaComponent > 0.05 { count += 1 }
+            }
+        }
+        return count
+    }
+
+    private func meanBrightness(_ view: NSView) -> Double {
+        let size = view.bounds.size
+        guard size.width > 0, size.height > 0,
+              let rep = view.bitmapImageRepForCachingDisplay(in: view.bounds) else { return -1 }
+        view.cacheDisplay(in: view.bounds, to: rep)
+        var total = 0.0
+        var count = 0
+        for x in stride(from: 0, to: rep.pixelsWide, by: 2) {
+            for y in stride(from: 0, to: rep.pixelsHigh, by: 2) {
+                if let c = rep.colorAt(x: x, y: y)?.usingColorSpace(.deviceRGB) {
+                    total += Double(c.brightnessComponent)
+                    count += 1
+                }
+            }
+        }
+        return count > 0 ? total / Double(count) : -1
+    }
+
+    private func differingPixelCount(_ a: NSView, _ b: NSView) -> Int {
+        guard let ra = a.bitmapImageRepForCachingDisplay(in: a.bounds),
+              let rb = b.bitmapImageRepForCachingDisplay(in: b.bounds) else { return -1 }
+        a.cacheDisplay(in: a.bounds, to: ra)
+        b.cacheDisplay(in: b.bounds, to: rb)
+        return differingPixels(ra, rb)
+    }
+
+    private func differingPixels(_ ra: NSBitmapImageRep, _ rb: NSBitmapImageRep) -> Int {
+        guard ra.pixelsWide == rb.pixelsWide, ra.pixelsHigh == rb.pixelsHigh else { return -1 }
+        var count = 0
+        for x in stride(from: 0, to: ra.pixelsWide, by: 2) {
+            for y in stride(from: 0, to: ra.pixelsHigh, by: 2) {
+                if let ca = ra.colorAt(x: x, y: y)?.usingColorSpace(.deviceRGB),
+                   let cb = rb.colorAt(x: x, y: y)?.usingColorSpace(.deviceRGB),
+                   abs(ca.redComponent - cb.redComponent) > 0.02
+                    || abs(ca.greenComponent - cb.greenComponent) > 0.02
+                    || abs(ca.blueComponent - cb.blueComponent) > 0.02 {
+                    count += 1
+                }
+            }
+        }
+        return count
+    }
+
+    private func pixelDrift(_ view: NSView, over seconds: TimeInterval) async -> Int {
+        guard view.bounds.width > 0, view.bounds.height > 0,
+              let ra = view.bitmapImageRepForCachingDisplay(in: view.bounds) else { return -1 }
+        view.cacheDisplay(in: view.bounds, to: ra)
+        try? await Task.sleep(nanoseconds: UInt64(seconds * 1_000_000_000))
+        guard let rb = view.bitmapImageRepForCachingDisplay(in: view.bounds) else { return -1 }
+        view.cacheDisplay(in: view.bounds, to: rb)
+        return differingPixels(ra, rb)
+    }
+
+    private func hostedTile(_ tile: Tile, selected: Bool) -> NSView {
+        let view = NSHostingView(rootView:
+            TileView(tile: tile, selected: selected).frame(width: 320, height: 48))
+        view.frame = NSRect(x: 0, y: 0, width: 320, height: 48)
+        view.layoutSubtreeIfNeeded()
+        return view
+    }
+
+    private func sendKey(
+        _ keyCode: UInt16, characters: String = "", isRepeat: Bool = false,
+        modifiers: NSEvent.ModifierFlags = []
+    ) {
+        guard let event = NSEvent.keyEvent(
+            with: .keyDown, location: .zero, modifierFlags: modifiers, timestamp: 0,
+            windowNumber: 0, context: nil, characters: characters, charactersIgnoringModifiers: characters,
+            isARepeat: isRepeat, keyCode: keyCode) else { return }
+        NSApp.sendEvent(event)
+    }
+
+    func run() async {
+        NSLog("SELFTEST begin mode=%@", fake == nil ? "live-smoke" : "hermetic")
+
+        await wait("service-online") { self.model.snapshot.online }
+        let snap = model.snapshot
+        // Live mode observes the user's real node: log counts only, never identifiers or names.
+        if fake == nil {
+            NSLog("SELFTEST info version=%@ networks=%d",
+                  snap.state.status?.version ?? "?", snap.state.networks.count)
+        } else {
+            NSLog("SELFTEST info address=%@ version=%@ networks=%d",
+                  snap.state.status?.address ?? "?", snap.state.status?.version ?? "?",
+                  snap.state.networks.count)
+        }
+        check("status-decoded", snap.state.status?.address.isEmpty == false)
+
+        // Offline state rendering is exercised at launch before first sync;
+        // here we verify the online root surface with real data.
+        let previousApp = NSWorkspace.shared.frontmostApplication
+        panel.show()
+        try? await Task.sleep(nanoseconds: 400_000_000)
+        check("panel-visible", panel.isVisible && panel.isWindowVisibleForTesting)
+        if background {
+            check("background-no-focus-taken",
+                  !NSApp.isActive && !panel.isKeyForTesting
+                  && NSWorkspace.shared.frontmostApplication == previousApp,
+                  "active=\(NSApp.isActive) key=\(panel.isKeyForTesting)")
+        }
+        NSLog("SELFTEST diag key=%d windowVisible=%d",
+              panel.isKeyForTesting ? 1 : 0, panel.isWindowVisibleForTesting ? 1 : 0)
+        let tiles = model.visibleTiles
+        if fake == nil {
+            NSLog("SELFTEST root-tiles=%d", tiles.count)
+        } else {
+            NSLog("SELFTEST root-titles=%@", tiles.map(\.title).joined(separator: " | "))
+        }
+        check("root-has-quit", tiles.contains { $0.id == "quit" })
+        check("root-has-address", tiles.contains { $0.id == "my-address" })
+        check("network-tiles-pinned",
+              snap.state.networks.allSatisfy { nw in tiles.contains { $0.id == "net-\(nw.id)" && $0.pinned } })
+        check("root-sections-labeled",
+              model.visibleSections.map(\.label) == ["NETWORKS", "ACTIONS", "STATUS"],
+              "labels=\(model.visibleSections.map(\.label))")
+        check("root-address-in-status",
+              model.visibleSections.last?.tiles.contains { $0.id == "my-address" } == true)
+        if let hosting = panel.contentViewForTesting {
+            hosting.layoutSubtreeIfNeeded()
+            check("view-hosted", hosting.frame.width > 0 && hosting.subviews.count > 0,
+                  "frame=\(hosting.frame) subviews=\(hosting.subviews.count)")
+            check("view-renders-pixels", renderedPixelCount(hosting) > 10_000,
+                  "pixels=\(renderedPixelCount(hosting))")
+        }
+
+        // Blur-hide: reactivate the previously frontmost app, panel must hide.
+        if background {
+            skip("hide-on-blur", "needs real app activation")
+        } else {
+            previousApp?.activate(options: [.activateIgnoringOtherApps])
+            try? await Task.sleep(nanoseconds: 1_200_000_000)
+            check("hide-on-blur", !panel.isVisible)
+        }
+
+        // Fresh root on re-show.
+        model.push(.about)
+        model.query = "leftover"
+        panel.show()
+        check("fresh-root-on-show",
+              model.currentScreen == .root && model.query.isEmpty
+              && model.zoomedTileID == nil && model.toast == nil)
+
+        // Keyboard path: synthesized key events through the local monitor.
+        try? await Task.sleep(nanoseconds: 500_000_000)
+        if background {
+            skip("key-typing-updates-query", "needs the real text field")
+            skip("key-backspace-edits-query", "needs the real text field")
+        } else {
+            sendKey(0, characters: "z")
+            try? await Task.sleep(nanoseconds: 300_000_000)
+            check("key-typing-updates-query", model.query == "z", "query=\(model.query)")
+            sendKey(51, characters: "\u{7F}") // backspace deletes the character in the field editor
+            try? await Task.sleep(nanoseconds: 300_000_000)
+            check("key-backspace-edits-query", model.query.isEmpty, "query=\(model.query)")
+        }
+        let selBefore = model.selectedIndex
+        sendKey(125) // down
+        check("key-down-moves-selection", model.selectedIndex > selBefore)
+        sendKey(126) // up
+        check("key-up-returns-selection", model.selectedIndex == selBefore)
+        model.push(.about)
+        sendKey(53) // esc in drill-down goes up, panel stays
+        check("key-esc-pops", model.currentScreen == .root && panel.isVisible)
+        model.push(.about)
+        sendKey(51) // backspace on empty query goes up
+        check("key-backspace-pops", model.currentScreen == .root)
+        sendKey(53) // esc at root hides
+        try? await Task.sleep(nanoseconds: 300_000_000)
+        check("key-esc-hides", !panel.isVisible)
+        panel.show()
+        try? await Task.sleep(nanoseconds: 300_000_000)
+
+        // Fuzzy filter keeps pinned networks, selects first selectable action.
+        model.resetToRoot()
+        model.query = "jnn"
+        check("fuzzy-keeps-pinned", model.pinnedTiles.count == max(1, snap.state.networks.count) || !model.pinnedTiles.isEmpty)
+        check("fuzzy-selects-join-prompt",
+              model.visibleTiles[model.selectedIndex].id == "join-prompt")
+        model.executeSelected()
+        check("join-prompt-opens-dialog-and-clears-query",
+              model.joinDialog != nil && model.query.isEmpty)
+        sendKey(53) // esc: the live smoke run must never submit a join
+        check("join-dialog-esc-closes-live", model.joinDialog == nil && panel.isVisible)
+
+        // A query matching only a status tile selects it, not a pinned network.
+        model.resetToRoot()
+        if snap.state.status?.address != nil {
+            model.query = "my address"
+            check("query-selects-status-tile",
+                  model.visibleTiles.indices.contains(model.selectedIndex)
+                  && model.visibleTiles[model.selectedIndex].id == "my-address")
+        }
+
+        // Breadcrumb crumbs return to ancestor views.
+        model.resetToRoot()
+        model.push(.about)
+        check("breadcrumb-two-levels", model.breadcrumb.count == 2)
+        model.popTo(depth: 0)
+        check("breadcrumb-pop-to-root", model.currentScreen == .root && model.breadcrumb.count == 1)
+        model.resetToRoot()
+
+        await runSettingsShortcutChecks()
+        if let fake { await runServiceWaitPhase(fake) }
+        if let fake { await runJoinDialogPhase(fake) }
+        if let fake { await runConnectingPhase(fake) }
+        if let fake { await runAbandonConnectionPhase(fake) }
+        if let fake { await runNotificationPhase(fake) }
+
+        // Copy tiles and zoom grammar against a real network (read-only actions).
+        if let real = snap.state.networks.first {
+            model.push(.network(id: real.id))
+            try? await Task.sleep(nanoseconds: 300_000_000) // let any scrim fade-out finish
+            let copyIDIndex = model.visibleTiles.firstIndex { $0.id == "copy-id-\(real.id)" } ?? 0
+            model.selectedIndex = copyIDIndex
+            NSPasteboard.general.clearContents()
+            NSPasteboard.general.setString("zoom-sentinel", forType: .string)
+            var plainBrightness = -1.0
+            if let hosting = panel.contentViewForTesting {
+                hosting.layoutSubtreeIfNeeded()
+                plainBrightness = meanBrightness(hosting)
+            }
+            sendKey(36) // return zooms the selected status tile
+            try? await Task.sleep(nanoseconds: 400_000_000)
+            check("enter-zooms-status-tile", model.zoomedTileID == "copy-id-\(real.id)")
+            check("zoom-first-enter-no-copy",
+                  NSPasteboard.general.string(forType: .string) == "zoom-sentinel")
+            if let hosting = panel.contentViewForTesting {
+                hosting.layoutSubtreeIfNeeded()
+                let zoomBrightness = meanBrightness(hosting)
+                NSLog("SELFTEST zoom brightness plain=%.4f zoomed=%.4f", plainBrightness, zoomBrightness)
+                check("zoom-scrim-dims-background",
+                      zoomBrightness >= 0 && zoomBrightness < plainBrightness * 0.85,
+                      "plain=\(plainBrightness) zoomed=\(zoomBrightness)")
+                check("zoom-overlay-renders", renderedPixelCount(hosting) > 10_000)
+            }
+            sendKey(53) // esc unzooms without leaving the drill-down
+            check("esc-unzooms-without-pop",
+                  model.zoomedTileID == nil && model.currentScreen == .network(id: real.id)
+                  && panel.isVisible)
+            try? await Task.sleep(nanoseconds: 400_000_000)
+            if let hosting = panel.contentViewForTesting {
+                hosting.layoutSubtreeIfNeeded()
+                let restored = meanBrightness(hosting)
+                check("unzoom-restores-brightness", abs(restored - plainBrightness) < 0.02,
+                      "plain=\(plainBrightness) restored=\(restored)")
+            }
+            // Backspace with a non-empty query unzooms without editing the query.
+            model.query = "copy"
+            model.selectedIndex = model.visibleTiles.firstIndex { $0.id == "copy-id-\(real.id)" } ?? 0
+            model.executeSelected()
+            check("query-filtered-zoom", model.zoomedTileID == "copy-id-\(real.id)")
+            sendKey(51)
+            check("backspace-unzooms-keeps-query", model.zoomedTileID == nil && model.query == "copy")
+            model.query = ""
+            // Enter twice copies and shows the in-panel toast.
+            model.selectedIndex = model.visibleTiles.firstIndex { $0.id == "copy-id-\(real.id)" } ?? 0
+            sendKey(36)
+            try? await Task.sleep(nanoseconds: 250_000_000)
+            sendKey(36)
+            try? await Task.sleep(nanoseconds: 300_000_000)
+            check("enter-executes-selected-action",
+                  NSPasteboard.general.string(forType: .string) == real.id)
+            check("copy-unzooms", model.zoomedTileID == nil)
+            check("copy-toast-shown", model.toast == "Network ID copied")
+            try? await Task.sleep(nanoseconds: 2_000_000_000)
+            check("copy-toast-auto-clears", model.toast == nil)
+            model.query = "zzzznothing"
+            check("query-drops-empty-sections", model.visibleSections.isEmpty)
+            model.query = ""
+            if !real.assignedAddresses.isEmpty {
+                model.push(.addresses(id: real.id))
+                if let addrTile = model.visibleTiles.first {
+                    model.execute(addrTile)
+                    model.execute(addrTile)
+                    let expected = real.assignedAddresses[0].split(separator: "/").first.map(String.init) ?? ""
+                    check("copy-address-strips-prefix", NSPasteboard.general.string(forType: .string) == expected)
+                }
+                model.pop()
+            }
+            if !real.routes.isEmpty {
+                model.push(.routes(id: real.id))
+                check("route-tiles-render", !model.visibleTiles.isEmpty)
+                model.pop()
+            }
+            model.pop()
+        }
+        if let nodeTile = model.visibleTiles.first(where: { $0.id == "my-address" }) {
+            model.execute(nodeTile)
+            model.execute(nodeTile)
+            check("copy-node-address",
+                  NSPasteboard.general.string(forType: .string) == snap.state.status?.address)
+        }
+
+        if let fake { await runLifecycle(fake) }
+
+        // About shows the live service version.
+        model.push(.about)
+        check("about-single-status-section",
+              model.visibleSections.count == 1 && model.visibleSections[0].role == .status)
+        let aboutTitles = model.visibleTiles.map(\.title).joined(separator: " | ")
+        if fake == nil {
+            NSLog("SELFTEST about-tiles=%d", model.visibleTiles.count)
+        } else {
+            NSLog("SELFTEST about=%@", aboutTitles)
+        }
+        check("about-service-version",
+              snap.state.status.map { aboutTitles.contains($0.version) } ?? false)
+        model.pop()
+
+        // Status vs action tile rendering, offscreen at fixed size.
+        let statusTile = Tile(id: "st", kind: .info, title: "Status: OK",
+                              subtitle: "Service-reported status", symbol: "info.square")
+        let actionTile = Tile(id: "ac", kind: .disconnect(id: "x"), title: "Disconnect",
+                              subtitle: "Leave network", symbol: "minus.circle", accent: .danger)
+        let statusPlainView = hostedTile(statusTile, selected: false)
+        let statusSelectedView = hostedTile(statusTile, selected: true)
+        let actionPlainView = hostedTile(actionTile, selected: false)
+        let actionSelectedView = hostedTile(actionTile, selected: true)
+        let statusPlain = meanBrightness(statusPlainView)
+        let actionPlain = meanBrightness(actionPlainView)
+        let statusDiff = differingPixelCount(statusPlainView, statusSelectedView)
+        let actionDiff = differingPixelCount(actionPlainView, actionSelectedView)
+        NSLog("SELFTEST tile-render status=%.4f action=%.4f statusDiff=%d actionDiff=%d",
+              statusPlain, actionPlain, statusDiff, actionDiff)
+        check("status-tile-flatter-than-action", statusPlain >= 0 && statusPlain < actionPlain)
+        check("status-tile-subtle-selection-feedback",
+              statusDiff > 0 && statusDiff < actionDiff,
+              "statusDiff=\(statusDiff) actionDiff=\(actionDiff)")
+        check("action-tile-selection-feedback", actionDiff > 100, "diff=\(actionDiff)")
+
+        NSLog("SELFTEST summary failures=%d", failures)
+        panel.hide()
+        fake?.stop()
+        if failures == 0 {
+            NSLog("SELFTEST quitting via Quit tile")
+            model.execute(Tile(id: "quit", kind: .quit, title: "Quit"))
+        } else {
+            NSApp.terminate(nil)
+        }
+    }
+
+    /// Service unreachable: pulsing waiting tile, dismissible overlay, auto-close on recovery.
+    /// Fake service only (drops connections, then restores them).
+    private func runServiceWaitPhase(_ fake: FakeZeroTierService) async {
+        fake.setDropConnections(true)
+        await wait("service-down-checked", timeout: 15) {
+            self.model.snapshot.checked && !self.model.snapshot.online
+        }
+        model.resetToRoot()
+        check("service-wait-overlay-on-show", model.connectingOverlay)
+        check("service-wait-overlay-tile",
+              model.connectingOverlayTile?.title == "Waiting for ZeroTier service…"
+              && model.connectingOverlayTile?.connecting == true)
+
+        sendKey(53) // esc dismisses only the overlay; the panel stays open on the root
+        check("service-wait-esc-dismisses-only",
+              !model.connectingOverlay && model.currentScreen == .root && panel.isVisible)
+        check("service-wait-root-usable",
+              model.visibleTiles.contains { $0.id == "about" }
+              && model.visibleTiles.contains { $0.id == "quit" }
+              && model.visibleTiles.indices.contains(model.selectedIndex)
+              && !model.visibleTiles[model.selectedIndex].disabled)
+        check("service-wait-waiting-tile-connecting",
+              model.visibleTiles.first { $0.id == "waiting" }?.connecting == true)
+        try? await Task.sleep(nanoseconds: 400_000_000) // let the scrim fade-out finish
+        if let hosting = panel.contentViewForTesting {
+            hosting.layoutSubtreeIfNeeded()
+            let drift = await pixelDrift(hosting, over: 0.6)
+            NSLog("SELFTEST service-wait-pulse drift=%d", drift)
+            check("service-wait-tile-pulses", drift > 50, "drift=\(drift)")
+        }
+        try? await Task.sleep(nanoseconds: 300_000_000)
+        check("service-wait-dismissal-sticks", !model.connectingOverlay)
+
+        model.resetToRoot()
+        check("service-wait-overlay-reraised-on-reshow", model.connectingOverlay)
+        model.query = "ab"
+        sendKey(51) // backspace dismisses without editing the query
+        check("service-wait-backspace-dismisses-only",
+              !model.connectingOverlay && model.query == "ab" && model.currentScreen == .root)
+        model.resetToRoot()
+        sendKey(36) // enter dismisses and executes nothing
+        check("service-wait-enter-dismisses-only",
+              !model.connectingOverlay && model.currentScreen == .root && panel.isVisible)
+        model.resetToRoot()
+        sendKey(125) // arrows dismiss, then move selection
+        check("service-wait-arrow-dismisses", !model.connectingOverlay)
+
+        model.resetToRoot()
+        check("service-wait-overlay-before-recovery", model.connectingOverlay)
+        fake.setDropConnections(false)
+        await wait("service-recovered", timeout: 15) { self.model.snapshot.online }
+        check("service-wait-overlay-auto-clears", !model.connectingOverlay)
+        check("service-wait-waiting-tile-gone",
+              !model.visibleTiles.contains { $0.id == "waiting" })
+        model.resetToRoot()
+    }
+
+    private static let keyCodes: [Character: UInt16] = [
+        "a": 0, "b": 11, "c": 8, "d": 2, "e": 14, "f": 3,
+        "0": 29, "1": 18, "2": 19, "3": 20, "4": 21, "5": 23, "6": 22, "7": 26, "8": 28, "9": 25,
+    ]
+
+    /// Types through the real key monitor and first responder, one key event per character.
+    private func typeKeys(_ text: String) async {
+        if background { // no key window: put the characters where the focused field would
+            for ch in text {
+                if let dialog = model.joinDialog {
+                    model.setJoinInput(dialog.input + String(ch))
+                } else {
+                    model.query += String(ch)
+                }
+            }
+            return
+        }
+        for ch in text {
+            guard let code = Self.keyCodes[ch] else { continue }
+            sendKey(code, characters: String(ch))
+            try? await Task.sleep(nanoseconds: 20_000_000)
+        }
+    }
+
+    /// Join New Network dialog end to end: tile -> dialog -> typed ID -> Enter -> fake service.
+    /// Leaves `testNetworkID` joined and held in REQUESTING_CONFIGURATION for the next phase.
+    private func runJoinDialogPhase(_ fake: FakeZeroTierService) async {
+        fake.setConnectDelay(nil)
+        fake.resetRequests()
+        model.resetToRoot()
+        let joinPosts = { fake.requests.filter { $0 == "POST /network/\(self.testNetworkID)" }.count }
+
+        // Opens from the tile; nothing is sent.
+        guard let tile = model.visibleTiles.first(where: { $0.id == "join-prompt" }) else {
+            check("join-dialog-tile-present", false)
+            return
+        }
+        model.execute(tile)
+        try? await Task.sleep(nanoseconds: 400_000_000)
+        check("join-dialog-opens", model.joinDialog == JoinDialog())
+        check("join-dialog-sends-nothing-on-open", joinPosts() == 0)
+        if let hosting = panel.contentViewForTesting {
+            hosting.layoutSubtreeIfNeeded()
+            check("join-dialog-renders", renderedPixelCount(hosting) > 0)
+        }
+        check("join-dialog-field-is-first-responder",
+              panel.contentViewForTesting?.window?.firstResponder is NSText)
+
+        // Modal: arrows do not move the tile selection.
+        let selBefore = model.selectedIndex
+        sendKey(125)
+        check("join-dialog-arrows-inert", model.selectedIndex == selBefore && model.joinDialog != nil)
+
+        // Typing reaches the field and is sanitized; backspace edits instead of closing.
+        await typeKeys("1234")
+        check("join-dialog-typing-reaches-field", model.joinDialog?.input == "1234",
+              "input=\(model.joinDialog?.input ?? "nil")")
+        if background {
+            // No field editor to delete characters; only check that the key never closes the dialog.
+            sendKey(51, characters: "\u{7f}")
+            check("join-dialog-backspace-does-not-close", model.joinDialog != nil)
+            skip("join-dialog-backspace-edits", "needs the real text field")
+            skip("join-dialog-backspace-empty-keeps-dialog", "needs the real text field")
+            model.setJoinInput("")
+        } else {
+            sendKey(51, characters: "\u{7f}") // backspace
+            check("join-dialog-backspace-edits",
+                  model.joinDialog?.input == "123" && model.joinDialog != nil)
+            for _ in 0..<3 { sendKey(51, characters: "\u{7f}") }
+            sendKey(51, characters: "\u{7f}") // backspace on an empty field
+            check("join-dialog-backspace-empty-keeps-dialog", model.joinDialog?.input == "")
+        }
+        model.setJoinInput("1234-5678-90AB-CDE") // pasted, 15 hex digits
+        check("join-dialog-paste-sanitized", model.joinDialog?.input == "1234567890abcde")
+
+        // Incomplete ID cannot be submitted.
+        sendKey(36)
+        check("join-dialog-incomplete-blocks-enter", model.joinDialog != nil && joinPosts() == 0)
+
+        // Esc cancels with no side effects.
+        sendKey(53)
+        check("join-dialog-esc-cancels",
+              model.joinDialog == nil && joinPosts() == 0 && model.currentScreen == .root && panel.isVisible)
+
+        // Full ID through real keys; a held Enter joins exactly once.
+        try? await Task.sleep(nanoseconds: 300_000_000)
+        model.execute(tile)
+        try? await Task.sleep(nanoseconds: 300_000_000)
+        await typeKeys(testNetworkID)
+        check("join-dialog-complete-id-typed", model.joinDialog?.isValid == true,
+              "input=\(model.joinDialog?.input ?? "nil") responder=\(String(describing: panel.contentViewForTesting?.window?.firstResponder))")
+        sendKey(36)
+        sendKey(36, isRepeat: true)
+        sendKey(36, isRepeat: true)
+        check("join-dialog-enter-closes", model.joinDialog == nil)
+        check("join-dialog-joining-tile-immediate", model.joiningIDs.contains(testNetworkID))
+        await wait("join-dialog-listed-by-service") {
+            self.model.snapshot.state.networks.contains { $0.id == self.testNetworkID }
+        }
+        check("join-dialog-single-post", joinPosts() == 1, "posts=\(joinPosts())")
+        check("join-dialog-repeat-did-not-reopen", model.joinDialog == nil)
+
+        // Already joined: message, dialog stays, no second request.
+        try? await Task.sleep(nanoseconds: 300_000_000)
+        model.selectedIndex = model.visibleTiles.firstIndex { $0.id == "join-prompt" } ?? 0
+        model.execute(tile)
+        try? await Task.sleep(nanoseconds: 300_000_000)
+        await typeKeys(testNetworkID)
+        sendKey(36)
+        check("join-dialog-already-joined-stays-open",
+              model.joinDialog?.message == "Already joined" && joinPosts() == 1)
+        sendKey(53)
+        check("join-dialog-closed-after-already-joined", model.joinDialog == nil)
+        model.resetToRoot()
+    }
+
+    /// A connection that never completes can be abandoned with Disconnect. Fake service only.
+    /// Cleans up after itself (forgets the saved entry) so later phases see the same state.
+    private func runAbandonConnectionPhase(_ fake: FakeZeroTierService) async {
+        let id = "feedfacecafe0001"
+        model.resetToRoot()
+        fake.seedConnected(id: id, name: "stuck-net")
+        fake.setStatus(id, "REQUESTING_CONFIGURATION")
+        await wait("abandon-network-listed-connecting") {
+            self.model.network(id)?.status == "REQUESTING_CONFIGURATION"
+        }
+        model.push(.network(id: id))
+        model.dismissConnectingOverlay()
+        try? await Task.sleep(nanoseconds: 300_000_000)
+        let selected = model.visibleTiles.indices.contains(model.selectedIndex)
+            ? model.visibleTiles[model.selectedIndex] : nil
+        check("abandon-disconnect-is-default-selection", selected?.id == "disconnect-\(id)")
+
+        sendKey(36) // enter on Disconnect opens the confirmation and sends nothing
+        check("abandon-enter-opens-dialog", model.pendingConfirmation != nil)
+        check("abandon-no-delete-before-confirm", fake.network(id) != nil)
+        sendKey(53) // esc cancels; the attempt keeps running
+        check("abandon-cancel-keeps-attempt",
+              model.pendingConfirmation == nil && fake.network(id) != nil
+              && model.currentScreen == .network(id: id))
+
+        sendKey(36)
+        sendKey(36) // enter on the focused confirm button
+        await wait("abandon-network-removed-from-service") { fake.network(id) == nil }
+        await wait("abandon-settings-saved") { self.model.savedNetwork(id) != nil }
+        check("abandon-returns-to-root", model.currentScreen == .root)
+
+        // Cleanup: forget the saved entry.
+        model.push(.saved(id: id))
+        if let forget = model.visibleTiles.first(where: { $0.id == "forget-\(id)" }) {
+            model.execute(forget)
+            model.confirmPending()
+        }
+        await wait("abandon-cleanup-forgotten") { self.model.savedNetwork(id) == nil }
+        model.resetToRoot()
+    }
+
+    /// cmd+, and the Settings screen. Read-only: no toggle is flipped, so it is safe in live mode too.
+    private func runSettingsShortcutChecks() async {
+        model.resetToRoot()
+        sendKey(43, characters: ",", modifiers: [.command])
+        check("settings-cmd-comma-opens",
+              model.currentScreen == .settings && model.query.isEmpty,
+              "screen=\(model.currentScreen) query=\(model.query)")
+        check("settings-breadcrumb", model.breadcrumb == ["myZT", "Settings"])
+        check("settings-three-toggle-tiles",
+              model.visibleTiles.count == 3 && model.visibleTiles.allSatisfy(\.isToggle),
+              "tiles=\(model.visibleTiles.map(\.id))")
+        check("settings-section-labeled", model.visibleSections.map(\.label) == ["NOTIFICATIONS"])
+        if let hosting = panel.contentViewForTesting {
+            try? await Task.sleep(nanoseconds: 300_000_000)
+            hosting.layoutSubtreeIfNeeded()
+            check("settings-view-renders-pixels", renderedPixelCount(hosting) > 10_000)
+        }
+        sendKey(43, characters: ",", modifiers: [.command])
+        check("settings-cmd-comma-again-is-noop", model.stack == [.root, .settings])
+        sendKey(53) // esc goes up
+        check("settings-esc-returns-to-root", model.currentScreen == .root && panel.isVisible)
+
+        sendKey(43, characters: ",", modifiers: [.command, .shift])
+        check("settings-cmd-shift-comma-ignored", model.currentScreen == .root)
+
+        model.openJoinDialog()
+        sendKey(43, characters: ",", modifiers: [.command])
+        check("settings-ignored-with-join-dialog",
+              model.currentScreen == .root && model.joinDialog != nil && model.joinDialog?.input == "")
+        sendKey(53)
+        check("settings-join-dialog-closed", model.joinDialog == nil)
+
+        // Root tile reaches the same screen.
+        if let tile = model.visibleTiles.first(where: { $0.id == "settings" }) {
+            model.execute(tile)
+            check("settings-root-tile-opens", model.currentScreen == .settings)
+        } else {
+            check("settings-root-tile-opens", false, "no settings tile at root")
+        }
+        model.resetToRoot()
+    }
+
+    /// Toggles, permission flow and routing by panel visibility. Fake service and recording
+    /// notifier only: the real Notification Center and the user's preferences are never touched.
+    private func runNotificationPhase(_ fake: FakeZeroTierService) async {
+        guard let recorder = model.notifier as? RecordingNotifier else {
+            check("notify-hermetic-notifier", false, "model does not use the recording notifier")
+            return
+        }
+        let id = "5e1f7e57c0ffee01"
+        let id2 = "5e1f7e57c0ffee02"
+        fake.setConnectDelay(nil)
+
+        check("notify-all-off-by-default",
+              NotificationEvent.allCases.allSatisfy { !model.isNotificationEnabled($0) })
+        check("notify-no-prompt-before-opt-in", recorder.authorizationRequests == 0)
+
+        // Turn all three on through the Settings tiles. Tiles are executed directly (the key path is
+        // covered by the shortcut checks), so a stray focus loss cannot swallow the input.
+        await ensurePanelVisible()
+        model.resetToRoot()
+        model.openSettings()
+        for event in NotificationEvent.allCases {
+            if let tile = model.visibleTiles.first(where: { $0.id == "setting-\(event.rawValue)" }) {
+                model.execute(tile)
+            }
+            await wait("notify-\(event.rawValue)-turned-on") { self.model.isNotificationEnabled(event) }
+        }
+        check("notify-permission-asked-exactly-once", recorder.authorizationRequests == 1,
+              "requests=\(recorder.authorizationRequests)")
+        check("notify-toggle-tiles-show-on",
+              model.visibleTiles.allSatisfy { $0.toggleOn && $0.subtitle.hasPrefix("On") })
+
+        // Panel hidden: events become system notifications.
+        panel.hide()
+        var posts = recorder.posts.count
+        model.backend.join(id)
+        await wait("notify-network-listed") { self.model.network(id) != nil }
+        fake.connectNow(id)
+        await wait("notify-hidden-connected-posts") { recorder.posts.count == posts + 1 }
+        check("notify-connected-body", recorder.posts.last?.body.hasPrefix("Connected to") == true,
+              recorder.posts.last?.body ?? "")
+        posts = recorder.posts.count
+        fake.requireAuthentication(id: id, url: "https://login.example.com/zt?code=selftest")
+        await wait("notify-hidden-auth-posts") { recorder.posts.count == posts + 1 }
+        check("notify-auth-body", recorder.posts.last?.body.contains(id) == true)
+        try? await Task.sleep(nanoseconds: 3_000_000_000) // many polls later: still exactly one
+        check("notify-auth-once-per-episode", recorder.posts.count == posts + 1)
+        posts = recorder.posts.count
+        model.backend.disconnect(id)
+        await wait("notify-hidden-disconnected-posts") { recorder.posts.count == posts + 1 }
+        check("notify-disconnected-body", recorder.posts.last?.body.hasPrefix("Disconnected from") == true,
+              recorder.posts.last?.body ?? "")
+        check("notify-hidden-no-toast", model.toast == nil)
+        model.backend.forget(id)
+
+        // Panel visible: toast only, never a notification.
+        await ensurePanelVisible()
+        posts = recorder.posts.count
+        model.backend.join(id2)
+        await wait("notify-visible-network-listed") { self.model.network(id2) != nil }
+        await ensurePanelVisible()
+        fake.connectNow(id2)
+        await wait("notify-visible-connected-toast") { self.model.toast?.hasPrefix("Connected to") == true }
+        check("notify-visible-connected-no-post", recorder.posts.count == posts)
+        await ensurePanelVisible()
+        model.backend.disconnect(id2)
+        await wait("notify-visible-disconnected-toast") { self.model.toast?.hasPrefix("Disconnected from") == true }
+        check("notify-visible-disconnected-no-post", recorder.posts.count == posts)
+        model.backend.forget(id2)
+
+        // Panel hidden with the toggle off: nothing.
+        model.openSettings()
+        if let tile = model.visibleTiles.first(where: { $0.id == "setting-disconnected" }) {
+            model.execute(tile)
+        }
+        check("notify-disconnected-turned-off", !model.isNotificationEnabled(.disconnected))
+        panel.hide()
+        posts = recorder.posts.count
+        model.backend.join(id)
+        await wait("notify-off-network-listed") { self.model.network(id) != nil }
+        model.backend.disconnect(id)
+        await wait("notify-off-network-removed") { self.model.network(id) == nil }
+        try? await Task.sleep(nanoseconds: 800_000_000)
+        check("notify-hidden-and-off-posts-nothing", recorder.posts.count == posts)
+        model.backend.forget(id)
+
+        // Leave things as the later phases expect.
+        for event in NotificationEvent.allCases where model.isNotificationEnabled(event) {
+            model.toggleNotification(event)
+        }
+
+        // Permission denied: the toggle stays off and a dialog offers System Settings.
+        await ensurePanelVisible()
+        recorder.state = .denied
+        model.resetToRoot()
+        model.openSettings()
+        let opened = recorder.settingsOpened
+        if let tile = model.visibleTiles.first(where: { $0.id == "setting-connected" }) {
+            model.execute(tile)
+        }
+        await wait("notify-blocked-dialog-shown") { self.model.pendingConfirmation?.kind == .blockedNotifications }
+        check("notify-blocked-dialog-title", model.confirmationTile?.title == "Notifications are blocked")
+        check("notify-blocked-confirm-label", model.pendingConfirmation?.confirmLabel == "Open Settings")
+        check("notify-blocked-toggle-stays-off", !model.isNotificationEnabled(.connected))
+        model.cancelConfirmation()
+        check("notify-blocked-cancel-opens-nothing", recorder.settingsOpened == opened)
+        if let tile = model.visibleTiles.first(where: { $0.id == "setting-connected" }) {
+            model.execute(tile)
+        }
+        await wait("notify-blocked-dialog-shown-again") { self.model.pendingConfirmation?.kind == .blockedNotifications }
+        model.activateConfirmationFocus() // focus starts on Open Settings
+        check("notify-blocked-open-settings-called-once", recorder.settingsOpened == opened + 1)
+        check("notify-blocked-stays-on-settings-and-off",
+              model.currentScreen == .settings && !model.isNotificationEnabled(.connected))
+        recorder.state = .granted
+        model.resetToRoot()
+        await ensurePanelVisible()
+        try? await Task.sleep(nanoseconds: 300_000_000)
+    }
+
+    /// The panel hides itself on any focus loss, which can happen spuriously under automation.
+    /// Re-show it so routing checks start from the state they name.
+    private func ensurePanelVisible() async {
+        guard !panel.isVisible else { return }
+        NSLog("SELFTEST note panel was hidden by a focus loss; re-showing")
+        panel.show()
+        try? await Task.sleep(nanoseconds: 300_000_000)
+    }
+
+    /// Join, connecting visuals, lockout and the connect transition. Fake service only.
+    private func runConnectingPhase(_ fake: FakeZeroTierService) async {
+        // Join-by-typing against the fake service with a synthetic ID. Hold the network in
+        // connecting so the visuals and submenu lockout can be inspected.
+        // The join itself already ran through the join dialog (runJoinDialogPhase); the typing
+        // shortcut still has to surface its tile.
+        model.query = testNetworkID
+        check("join-tile-first", model.visibleTiles[model.selectedIndex].kind == .join(id: testNetworkID))
+        model.query = ""
+        try? await Task.sleep(nanoseconds: 400_000_000) // let the join dialog's fade-out finish
+        await wait("join-listed-by-service") {
+            self.model.snapshot.state.networks.contains { $0.id == self.testNetworkID }
+        }
+
+        // Connecting state: the fake holds the network in REQUESTING_CONFIGURATION.
+        await wait("synthetic-connecting-status") {
+            self.model.network(self.testNetworkID)?.status == "REQUESTING_CONFIGURATION"
+        }
+        check("root-tile-connecting",
+              model.visibleTiles.first { $0.id == "net-\(testNetworkID)" }?.connecting == true)
+        var plainRootBrightness = -1.0
+        if let hosting = panel.contentViewForTesting {
+            hosting.layoutSubtreeIfNeeded()
+            plainRootBrightness = meanBrightness(hosting)
+            let drift = await pixelDrift(hosting, over: 0.6)
+            NSLog("SELFTEST connecting-pulse drift=%d", drift)
+            check("connecting-tile-pulses", drift > 50, "drift=\(drift)")
+        }
+
+        // Submenu lockout with the establishing-connection overlay.
+        model.push(.network(id: testNetworkID))
+        check("connecting-overlay-on-entry", model.connectingOverlay)
+        let drill = model.visibleTiles
+        check("drill-has-four-toggles", drill.filter(\.isToggle).count == 4)
+        check("drill-has-disconnect", drill.contains { $0.id == "disconnect-\(testNetworkID)" })
+        check("connecting-lockout",
+              drill.filter { ($0.role == .action || $0.kind.isCopy) && $0.id != "disconnect-\(testNetworkID)" }
+                  .allSatisfy { $0.disabled && $0.connecting })
+        if let live = drill.first(where: { $0.id == "disconnect-\(testNetworkID)" }) {
+            check("connecting-disconnect-stays-live", !live.disabled && !live.connecting)
+        }
+        check("connecting-info-readable",
+              drill.filter { $0.kind == .info }.allSatisfy { !$0.disabled })
+        let drillSections = model.visibleSections
+        check("drill-sections-separated",
+              drillSections.map(\.label) == ["ACTIONS", "STATUS"]
+              && drillSections[0].tiles.allSatisfy { $0.role == .action }
+              && drillSections[1].tiles.allSatisfy { $0.role == .status },
+              "labels=\(drillSections.map(\.label))")
+        if let hosting = panel.contentViewForTesting {
+            try? await Task.sleep(nanoseconds: 400_000_000) // let the scrim fade-in settle
+            hosting.layoutSubtreeIfNeeded()
+            let overlayBrightness = meanBrightness(hosting)
+            check("overlay-scrim-dims-background",
+                  overlayBrightness >= 0 && plainRootBrightness > 0
+                  && overlayBrightness < plainRootBrightness * 0.85,
+                  "plain=\(plainRootBrightness) overlay=\(overlayBrightness)")
+            check("drill-renders-within-panel",
+                  hosting.frame.width == 720 && hosting.frame.height == 520
+                  && renderedPixelCount(hosting) > 10_000,
+                  "frame=\(hosting.frame) pixels=\(renderedPixelCount(hosting))")
+        }
+        sendKey(53) // esc dismisses only the overlay, stays in the submenu
+        check("esc-dismisses-overlay-only",
+              !model.connectingOverlay && model.currentScreen == .network(id: testNetworkID)
+              && panel.isVisible)
+        var keyboardReachesStatus = false
+        for _ in 0..<model.visibleTiles.count {
+            sendKey(125) // down
+            if model.visibleTiles[model.selectedIndex].role == .status { keyboardReachesStatus = true }
+        }
+        check("key-reaches-status-tiles", keyboardReachesStatus)
+        check("key-skips-disabled-tiles", !model.visibleTiles[model.selectedIndex].disabled)
+
+        model.pop()
+        model.push(.network(id: testNetworkID))
+        check("overlay-reappears-on-reentry", model.connectingOverlay)
+        sendKey(36) // enter dismisses only the overlay, executes nothing
+        check("enter-dismisses-overlay-only",
+              !model.connectingOverlay && model.zoomedTileID == nil
+              && model.currentScreen == .network(id: testNetworkID))
+        model.pop()
+        model.push(.network(id: testNetworkID))
+        model.query = "copy"
+        sendKey(51) // backspace dismisses the overlay without editing the query
+        check("backspace-dismisses-overlay-keeps-query",
+              !model.connectingOverlay && model.query == "copy"
+              && model.currentScreen == .network(id: testNetworkID))
+        model.query = ""
+        if let info = model.visibleTiles.first(where: { $0.id == "eth-\(testNetworkID)" }) {
+            model.execute(info)
+            check("info-zoom-works-while-connecting", model.zoomedTileID == info.id)
+            sendKey(53)
+            check("esc-unzooms-info-while-connecting",
+                  model.zoomedTileID == nil && model.currentScreen == .network(id: testNetworkID))
+        }
+
+        // Real connect transition: the fake reports OK; toast, unlock and overlay auto-clear.
+        model.pop()
+        model.push(.network(id: testNetworkID))
+        check("overlay-shown-before-connect", model.connectingOverlay)
+        fake.connectNow(testNetworkID)
+        await wait("synthetic-connected") {
+            self.model.network(self.testNetworkID)?.status == "OK"
+        }
+        let connectedName = model.network(testNetworkID)?.name ?? ""
+        check("connected-toast", model.toast == "Connected to \(connectedName)",
+              "toast=\(model.toast ?? "nil")")
+        check("connect-unlocks-tiles",
+              model.visibleTiles.allSatisfy { !$0.disabled && !$0.connecting })
+        check("overlay-auto-clears-on-connect", !model.connectingOverlay)
+        model.pop()
+    }
+
+    /// Opens the confirmation dialog for a Disconnect or Forget tile and checks that nothing
+    /// but an explicit confirm acts. Leaves a fresh dialog open for the caller to confirm.
+    private func exerciseDialog(for tile: Tile, joined: Bool) async {
+        let name = tile.title.lowercased()
+        let screen = model.currentScreen
+        let stillThere: () -> Bool = {
+            joined ? self.model.network(self.testNetworkID) != nil
+                   : self.model.savedNetwork(self.testNetworkID) != nil
+        }
+        model.selectedIndex = model.visibleTiles.firstIndex { $0.id == tile.id } ?? 0
+        let selected = model.selectedIndex
+        try? await Task.sleep(nanoseconds: 400_000_000)
+        var plainBrightness = -1.0
+        if let hosting = panel.contentViewForTesting {
+            hosting.layoutSubtreeIfNeeded()
+            plainBrightness = meanBrightness(hosting)
+        }
+
+        model.execute(tile)
+        check("\(name)-opens-dialog", model.pendingConfirmation != nil && stillThere())
+        try? await Task.sleep(nanoseconds: 400_000_000)
+        if let hosting = panel.contentViewForTesting {
+            hosting.layoutSubtreeIfNeeded()
+            let dialogBrightness = meanBrightness(hosting)
+            check("\(name)-dialog-scrim-dims-background",
+                  dialogBrightness >= 0 && plainBrightness > 0 && dialogBrightness < plainBrightness * 0.85,
+                  "plain=\(plainBrightness) dialog=\(dialogBrightness)")
+            check("\(name)-dialog-renders", renderedPixelCount(hosting) > 10_000)
+        }
+
+        sendKey(53) // esc cancels only
+        check("\(name)-esc-cancels",
+              model.pendingConfirmation == nil && stillThere() && model.currentScreen == screen
+              && model.selectedIndex == selected && panel.isVisible)
+
+        model.execute(tile)
+        sendKey(51) // backspace cancels only
+        check("\(name)-backspace-cancels",
+              model.pendingConfirmation == nil && stillThere() && model.currentScreen == screen)
+
+        model.execute(tile)
+        check("\(name)-focus-starts-on-confirm", model.confirmationFocus == .confirm)
+        var beforeFocus: NSBitmapImageRep?
+        if let hosting = panel.contentViewForTesting {
+            hosting.layoutSubtreeIfNeeded()
+            beforeFocus = hosting.bitmapImageRepForCachingDisplay(in: hosting.bounds)
+            if let rep = beforeFocus { hosting.cacheDisplay(in: hosting.bounds, to: rep) }
+        }
+        sendKey(123) // left moves focus to Cancel without cancelling
+        try? await Task.sleep(nanoseconds: 400_000_000)
+        if let hosting = panel.contentViewForTesting, let before = beforeFocus,
+           let after = hosting.bitmapImageRepForCachingDisplay(in: hosting.bounds) {
+            hosting.layoutSubtreeIfNeeded()
+            hosting.cacheDisplay(in: hosting.bounds, to: after)
+            let changed = differingPixels(before, after)
+            NSLog("SELFTEST focus-highlight changed pixels=%d", changed)
+            check("\(name)-focus-highlight-redraws", changed > 50, "changed=\(changed)")
+        }
+        check("\(name)-left-focuses-cancel",
+              model.pendingConfirmation != nil && model.confirmationFocus == .cancel && stillThere())
+        sendKey(124) // right moves back to confirm
+        check("\(name)-right-focuses-confirm",
+              model.pendingConfirmation != nil && model.confirmationFocus == .confirm)
+        sendKey(126) // up behaves like left
+        sendKey(125) // down behaves like right
+        check("\(name)-up-down-move-focus",
+              model.pendingConfirmation != nil && model.confirmationFocus == .confirm && stillThere())
+        sendKey(48) // tab switches to Cancel
+        check("\(name)-tab-focuses-cancel",
+              model.pendingConfirmation != nil && model.confirmationFocus == .cancel
+              && model.query.isEmpty && stillThere())
+        sendKey(48) // tab wraps back to confirm
+        check("\(name)-tab-wraps-to-confirm",
+              model.pendingConfirmation != nil && model.confirmationFocus == .confirm)
+        sendKey(48, modifiers: .shift) // shift+tab also switches
+        check("\(name)-shift-tab-switches",
+              model.pendingConfirmation != nil && model.confirmationFocus == .cancel)
+        sendKey(48, modifiers: .shift)
+        check("\(name)-shift-tab-wraps",
+              model.pendingConfirmation != nil && model.confirmationFocus == .confirm && stillThere())
+        sendKey(123)
+        sendKey(36) // enter on Cancel cancels without acting
+        check("\(name)-enter-on-cancel-cancels",
+              model.pendingConfirmation == nil && stillThere() && model.currentScreen == screen)
+        model.execute(tile)
+        check("\(name)-focus-resets-on-reopen",
+              model.pendingConfirmation != nil && model.confirmationFocus == .confirm)
+        sendKey(48) // tab to Cancel, then enter acts on the newly focused button
+        sendKey(36)
+        check("\(name)-enter-after-tab-cancels",
+              model.pendingConfirmation == nil && stillThere() && model.currentScreen == screen)
+        model.cancelConfirmation()
+
+        model.selectedIndex = selected
+        model.execute(tile)
+        sendKey(36, isRepeat: true) // a held Enter never confirms
+        check("\(name)-enter-repeat-ignored", model.pendingConfirmation != nil && stillThere())
+
+        model.cancelConfirmation()
+        model.execute(tile)
+        model.query = "q" // typing changes the query, which cancels
+        check("\(name)-typing-cancels", model.pendingConfirmation == nil && stillThere())
+        model.query = ""
+        model.selectedIndex = selected
+        model.execute(tile)
+        check("\(name)-dialog-ready-to-confirm", model.pendingConfirmation != nil)
+    }
+
+    /// Disconnect -> saved -> reconnect -> disconnect -> forget through the real tiles.
+    /// Fake service only; the synthetic network reaches OK so Disconnect is enabled.
+    private func runLifecycle(_ fake: FakeZeroTierService) async {
+        fake.setConnectDelay(nil)
+        model.resetToRoot()
+        model.push(.network(id: testNetworkID))
+        let networkName = model.network(testNetworkID)?.name ?? ""
+        let disconnect = model.visibleTiles.first { $0.id == "disconnect-\(testNetworkID)" }
+        check("disconnect-tile-enabled-when-connected", disconnect?.disabled == false)
+        if let disconnect {
+            await exerciseDialog(for: disconnect, joined: true)
+            sendKey(36) // enter confirms
+        }
+        await wait("disconnect-removed") {
+            !self.model.snapshot.state.networks.contains { $0.id == self.testNetworkID }
+        }
+        check("disconnected-toast", model.toast == "Disconnected from \(networkName)",
+              "toast=\(model.toast ?? "nil")")
+        check("disconnect-returns-to-root", model.currentScreen == .root)
+        await wait("disconnect-saved") {
+            self.model.snapshot.savedNetworks.contains { $0.id == self.testNetworkID }
+        }
+        let savedOnDisk = (try? String(contentsOfFile: fake.paths.savedNetworksPath, encoding: .utf8)) ?? ""
+        check("saved-file-compatible", savedOnDisk.contains(testNetworkID) && savedOnDisk.contains("settings"))
+        model.resetToRoot()
+        if let savedTile = model.visibleTiles.first(where: { $0.id == "saved-\(testNetworkID)" }) {
+            model.execute(savedTile)
+            if let reconnect = model.visibleTiles.first(where: { $0.id == "reconnect-\(testNetworkID)" }) {
+                model.execute(reconnect)
+            }
+        }
+        await wait("reconnect-listed") {
+            self.model.snapshot.state.networks.contains { $0.id == self.testNetworkID }
+        }
+        check("reconnected-tile-connecting",
+              model.visibleTiles.first { $0.id == "net-\(testNetworkID)" }?.connecting == true)
+        fake.connectNow(testNetworkID)
+        await wait("reconnected-ok") {
+            self.model.network(self.testNetworkID)?.status == "OK"
+        }
+        model.resetToRoot()
+        model.push(.network(id: testNetworkID))
+        if let again = model.visibleTiles.first(where: { $0.id == "disconnect-\(testNetworkID)" }) {
+            model.execute(again)
+            check("second-disconnect-also-asks", model.pendingConfirmation != nil)
+            sendKey(36)
+        }
+        await wait("disconnect-again-saved") {
+            self.model.snapshot.savedNetworks.contains { $0.id == self.testNetworkID }
+        }
+        model.resetToRoot()
+        model.push(.saved(id: testNetworkID))
+        check("saved-single-action-section",
+              model.visibleSections.count == 1 && model.visibleSections[0].role == .action)
+        if let forget = model.visibleTiles.first(where: { $0.id == "forget-\(testNetworkID)" }) {
+            await exerciseDialog(for: forget, joined: false)
+            sendKey(36) // enter confirms
+        }
+        await wait("forget-removed") {
+            !self.model.snapshot.savedNetworks.contains { $0.id == self.testNetworkID }
+        }
+    }
+}
