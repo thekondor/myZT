@@ -274,8 +274,28 @@ final class ServiceClientTests: XCTestCase {
         await client.join("8286ac0e4c123456")
         let snap = await client.snapshot
         XCTAssertEqual(snap.failureSerial, 1)
-        XCTAssertEqual(snap.lastFailure,
-                       MutationFailure(networkID: "8286ac0e4c123456", action: "join", status: 500))
+        XCTAssertEqual(snap.failures,
+                       [MutationFailure(networkID: "8286ac0e4c123456", action: "join", status: 500, serial: 1)])
+    }
+
+    func testTwoFailedJoinsInOneBatchAreBothReported() async {
+        write(paths.userTokenCandidates[0], "t")
+        StubURLProtocol.handler = { request in
+            let path = request.url!.path
+            if request.httpMethod == "POST" { return .json(500, ["error": "boom"]) }
+            if path.hasSuffix("/status") { return .json(200, Fixtures.status()) }
+            return .json(200, [] as [Any])
+        }
+        let client = makeClient()
+        await client.sync()
+        // Both queued before the drain runs, so they fail inside one batch.
+        await client.enqueuePost(path: "network/8286ac0e4c123456", body: "{}", action: "join")
+        await client.enqueuePost(path: "network/17d7a0472eabcdef", body: "{}", action: "join")
+        await client.tick()
+        let snap = await client.snapshot
+        XCTAssertEqual(snap.failureSerial, 2)
+        XCTAssertEqual(snap.failures.map(\.networkID), ["8286ac0e4c123456", "17d7a0472eabcdef"])
+        XCTAssertEqual(snap.failures.map(\.serial), [1, 2])
     }
 
     func testDeleteOfMissingNetworkIsNotAFailure() async {
@@ -310,6 +330,22 @@ final class ServiceClientTests: XCTestCase {
                        "must not leave the network when the settings could not be remembered")
         let snap = await client.snapshot
         XCTAssertEqual(snap.failureSerial, 1)
+    }
+
+    func testForgetFailureIsReportedAndEntryStays() async throws {
+        write(paths.userTokenCandidates[0], "t")
+        serveOK()
+        let store = SavedNetworksStore(path: paths.savedNetworksPath)
+        XCTAssertTrue(store.remember(SavedNetwork(id: "17d7a0472eabcdef", name: "corp", settings: "{}")))
+        let client = ServiceClient(paths: paths, session: session, elevator: nil, savedStore: store)
+        await client.sync()
+        let dir = (paths.savedNetworksPath as NSString).deletingLastPathComponent
+        try FileManager.default.setAttributes([.posixPermissions: 0o500], ofItemAtPath: dir)
+        defer { try? FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: dir) }
+        await client.forget("17d7a0472eabcdef")
+        let snap = await client.snapshot
+        XCTAssertEqual(snap.failures.map(\.action), ["forget"])
+        XCTAssertEqual(snap.savedNetworks.map(\.id), ["17d7a0472eabcdef"])
     }
 
     func testRedirectsAreNotFollowed() async {

@@ -103,6 +103,8 @@ struct MutationFailure: Equatable {
     var networkID: String?
     var action: String
     var status: UInt16
+    /// Position in the client's failure sequence; 0 until the client numbers it.
+    var serial: UInt64 = 0
 }
 
 struct ServiceSnapshot {
@@ -113,7 +115,9 @@ struct ServiceSnapshot {
     var state = ServiceState()
     var savedNetworks: [SavedNetwork] = []
     var mutationGeneration: UInt64 = 0
-    /// Bumps on every failed mutation so observers can tell a new failure from an old one.
+    /// Highest serial among `failures`; bumps on every failed mutation.
     var failureSerial: UInt64 = 0
-    var lastFailure: MutationFailure?
+    /// The most recent failures (oldest first), each numbered, so none is lost when several
+    /// happen before the model sees a snapshot.
+    var failures: [MutationFailure] = []
 }

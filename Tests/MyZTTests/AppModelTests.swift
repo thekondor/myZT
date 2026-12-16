@@ -898,7 +898,7 @@ final class AppModelTests: XCTestCase {
         model.joiningIDs.insert(id)
         var snap = onlineSnapshot()
         snap.failureSerial = 1
-        snap.lastFailure = MutationFailure(networkID: id, action: "join", status: 500)
+        snap.failures = [MutationFailure(networkID: id, action: "join", status: 500, serial: 1)]
         seed(snap)
         XCTAssertFalse(model.joiningIDs.contains(id), "a refused join must not stay 'connecting'")
         XCTAssertEqual(model.toast, "Could not join \(id)")
@@ -906,6 +906,33 @@ final class AppModelTests: XCTestCase {
         model.joiningIDs.insert(id)
         seed(snap)
         XCTAssertTrue(model.joiningIDs.contains(id))
+    }
+
+    func testTwoFailedJoinsReleaseBothConnectingStates() {
+        seed(onlineSnapshot())
+        let a = "17d7a0472eabcdef", b = "8286ac0e4c123456"
+        model.joiningIDs.formUnion([a, b])
+        var snap = onlineSnapshot()
+        snap.failureSerial = 2
+        snap.failures = [
+            MutationFailure(networkID: a, action: "join", status: 500, serial: 1),
+            MutationFailure(networkID: b, action: "join", status: 500, serial: 2),
+        ]
+        seed(snap)
+        XCTAssertFalse(model.joiningIDs.contains(a), "the first failure must not be lost")
+        XCTAssertFalse(model.joiningIDs.contains(b))
+        XCTAssertEqual(model.toast, "Could not join \(a) (+1 more)")
+    }
+
+    func testFailedForgetToastsWithSavedName() {
+        let id = "17d7a0472eabcdef"
+        var snap = onlineSnapshot()
+        snap.savedNetworks = [SavedNetwork(id: id, name: "corp", settings: "{}")]
+        seed(snap)
+        snap.failureSerial = 1
+        snap.failures = [MutationFailure(networkID: id, action: "forget", status: 0, serial: 1)]
+        seed(snap)
+        XCTAssertEqual(model.toast, "Could not forget corp")
     }
 
     // MARK: Tile roles and sections

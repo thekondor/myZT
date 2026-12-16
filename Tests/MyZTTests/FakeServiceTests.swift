@@ -228,6 +228,18 @@ final class FakeZeroTierServiceTests: FakeServiceTestCase {
         XCTAssertEqual(fake.networkIDs, [id])
     }
 
+    func testFailNextPostCanFailSeveralPosts() async throws {
+        fake.setConnectDelay(nil)
+        fake.failNextPost(status: 500, count: 2)
+        let first = try await request("POST", "network/\(id)", body: "{}")
+        let second = try await request("POST", "network/\(id)", body: "{}")
+        XCTAssertEqual([first.status, second.status], [500, 500])
+        XCTAssertEqual(fake.networkIDs, [], "failed POSTs change nothing")
+        let third = try await request("POST", "network/\(id)", body: "{}")
+        XCTAssertEqual(third.status, 200)
+        XCTAssertEqual(fake.networkIDs, [id])
+    }
+
     func testRequireAuthentication() async throws {
         fake.setConnectDelay(nil)
         _ = try await request("POST", "network/\(id)", body: "{}")

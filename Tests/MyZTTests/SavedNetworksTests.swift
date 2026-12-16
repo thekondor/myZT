@@ -80,6 +80,23 @@ final class SavedNetworksTests: XCTestCase {
         XCTAssertTrue(store.sorted.isEmpty)
     }
 
+    func testForgetReportsWriteFailureAndKeepsEntry() throws {
+        let store = SavedNetworksStore(path: path)
+        XCTAssertTrue(store.remember(SavedNetwork(id: "8286ac0e4c123456", name: "a", settings: "{}")))
+        // A read-only directory: the temp file for the rewrite cannot be created.
+        try FileManager.default.setAttributes([.posixPermissions: 0o500], ofItemAtPath: tmp)
+        defer { try? FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: tmp) }
+        XCTAssertFalse(store.forget("8286ac0e4c123456"))
+        XCTAssertEqual(store.sorted.map(\.id), ["8286ac0e4c123456"], "entry must stay listed")
+        let onDisk = try String(contentsOfFile: path, encoding: .utf8)
+        XCTAssertTrue(onDisk.contains("8286ac0e4c123456"), "file must be unchanged")
+    }
+
+    func testForgetOfUnknownIDSucceeds() {
+        let store = SavedNetworksStore(path: path)
+        XCTAssertTrue(store.forget("8286ac0e4c123456"))
+    }
+
     func testNonHexIDsAreIgnored() {
         let bad = #"{"zzzzzzzzzzzzzzzz":{"id":"zzzzzzzzzzzzzzzz","name":"x","settings":"{}"}}"#
         try? bad.write(toFile: path, atomically: true, encoding: .utf8)

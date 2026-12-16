@@ -25,6 +25,7 @@ final class FakeZeroTierService: @unchecked Sendable {
     private var dropConnections = false
     private var responseDelay: TimeInterval = 0
     private var failNextPostStatus: Int?
+    private var failPostsRemaining = 0
     private var requestLog: [String] = []
 
     init() {
@@ -124,7 +125,13 @@ final class FakeZeroTierService: @unchecked Sendable {
     func setRejectAuth(_ on: Bool) { locked { rejectAuth = on } }
     func setDropConnections(_ on: Bool) { locked { dropConnections = on } }
     func setResponseDelay(_ delay: TimeInterval) { locked { responseDelay = delay } }
-    func failNextPost(status: Int?) { locked { failNextPostStatus = status } }
+    /// Makes the next `count` POSTs answer `status` without changing any state; nil switches it off.
+    func failNextPost(status: Int?, count: Int = 1) {
+        locked {
+            failNextPostStatus = status
+            failPostsRemaining = status == nil ? 0 : max(count, 1)
+        }
+    }
 
     /// Adds a network that is already connected (status OK).
     func seedConnected(id: String, name: String, overrides: [String: Any] = [:]) {
@@ -325,7 +332,8 @@ final class FakeZeroTierService: @unchecked Sendable {
             return json(200, nw)
         case ("POST", 2) where parts[0] == "network":
             if let status = failNextPostStatus {
-                failNextPostStatus = nil
+                failPostsRemaining -= 1
+                if failPostsRemaining <= 0 { failNextPostStatus = nil }
                 return json(status, ["error": "injected failure"])
             }
             return post(id: parts[1], body: request.body)

@@ -43,9 +43,14 @@ final class SavedNetworksStore {
         return false
     }
 
-    func forget(_ id: String) {
-        entries.removeValue(forKey: id)
-        persist()
+    /// Returns false when the removal could not be written; the entry is then put back, so the
+    /// UI never shows a network as forgotten while its details are still on disk.
+    @discardableResult
+    func forget(_ id: String) -> Bool {
+        guard let previous = entries.removeValue(forKey: id) else { return true }
+        if persist() { return true }
+        entries[id] = previous
+        return false
     }
 
     @discardableResult

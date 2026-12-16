@@ -30,7 +30,8 @@ actor ServiceClient {
     private var deleteQueue: [(path: String, action: String)] = []
     private var rejectedToken: String?
     private var failureSerial: UInt64 = 0
-    private var lastFailure: MutationFailure?
+    private var failures: [MutationFailure] = []
+    private let failureHistoryLimit = 16
     private var ticking = false
     private var tickRequested = false
     private var elevationAttempts = 0
@@ -69,7 +70,7 @@ actor ServiceClient {
         ServiceSnapshot(
             online: online, checked: checked, state: state, savedNetworks: savedStore.sorted,
             mutationGeneration: mutationGeneration,
-            failureSerial: failureSerial, lastFailure: lastFailure)
+            failureSerial: failureSerial, failures: failures)
     }
 
     /// Dedicated session for the local service: no disk cache, cookies or credential storage,
@@ -172,7 +173,9 @@ actor ServiceClient {
     }
 
     func forget(_ id: String) {
-        savedStore.forget(id)
+        if !savedStore.forget(id) {
+            recordFailure(MutationFailure(networkID: id, action: "forget", status: 0))
+        }
         notifyIfChanged()
     }
 
@@ -211,7 +214,12 @@ actor ServiceClient {
 
     private func recordFailure(_ failure: MutationFailure) {
         failureSerial += 1
-        lastFailure = failure
+        var numbered = failure
+        numbered.serial = failureSerial
+        failures.append(numbered)
+        if failures.count > failureHistoryLimit {
+            failures.removeFirst(failures.count - failureHistoryLimit)
+        }
     }
 
     func sync() async {

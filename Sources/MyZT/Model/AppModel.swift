@@ -1047,13 +1047,21 @@ final class AppModel: ObservableObject {
 
         // A refused join/reconnect never produces a network, so release its "connecting" state
         // here instead of waiting forever; the optimistic toggle is retired by the generation bump.
-        if newSnapshot.failureSerial > seenFailureSerial, let failure = newSnapshot.lastFailure {
-            seenFailureSerial = newSnapshot.failureSerial
-            if let id = failure.networkID, !joinedIDs.contains(id) { joiningIDs.remove(id) }
-            let name = failure.networkID.flatMap { id in
-                newNetworks.first { $0.id == id }?.name.nonEmpty ?? id
+        // Every failure newer than the last one seen is handled, not only the latest.
+        let newFailures = newSnapshot.failures.filter { $0.serial > seenFailureSerial }
+            .sorted { $0.serial < $1.serial }
+        if let newest = newFailures.last {
+            seenFailureSerial = max(newSnapshot.failureSerial, newest.serial)
+            for failure in newFailures {
+                if let id = failure.networkID, !joinedIDs.contains(id) { joiningIDs.remove(id) }
+            }
+            let first = newFailures[0]
+            let name = first.networkID.flatMap { id in
+                newNetworks.first { $0.id == id }?.name.nonEmpty
+                    ?? newSnapshot.savedNetworks.first { $0.id == id }?.name.nonEmpty ?? id
             } ?? "network"
-            showToast("Could not \(failure.action) \(name)")
+            let more = newFailures.count > 1 ? " (+\(newFailures.count - 1) more)" : ""
+            showToast("Could not \(first.action) \(name)\(more)")
         }
 
         for nw in newSnapshot.state.networks {
