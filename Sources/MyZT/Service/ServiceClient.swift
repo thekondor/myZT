@@ -19,6 +19,12 @@ actor ServiceClient {
     private let session: URLSession
     private let elevator: TokenElevator?
     private let savedStore: SavedNetworksStore
+    private let listenerVerifier: ListenerVerifier?
+    /// A verified result is reused for this long, so the check costs one `netstat` per sync
+    /// interval rather than one per request.
+    private let listenerCacheSeconds: TimeInterval = 2
+    private var listenerCache: (check: ListenerCheck, at: Date, port: UInt16)?
+    private var listenerRefused = false
 
     private var token = ""
     private var port: UInt16 = 0
@@ -43,6 +49,7 @@ actor ServiceClient {
     private var lastNotifiedSaved: [SavedNetwork]?
     private var lastNotifiedGeneration: UInt64 = 0
     private var lastNotifiedFailureSerial: UInt64 = 0
+    private var lastNotifiedListenerRefused = false
 
     // Start due so the first tick syncs immediately instead of ~2.5 s after launch.
     private var tickCount: UInt64 = 10
@@ -56,8 +63,10 @@ actor ServiceClient {
         paths: ServicePaths = .default,
         session: URLSession? = nil,
         elevator: TokenElevator? = AppleScriptElevator(),
-        savedStore: SavedNetworksStore? = nil
+        savedStore: SavedNetworksStore? = nil,
+        listenerVerifier: ListenerVerifier? = LiveListenerVerifier()
     ) {
+        self.listenerVerifier = listenerVerifier
         self.paths = paths
         self.session = session ?? Self.makeSession()
         self.elevator = elevator
@@ -70,7 +79,8 @@ actor ServiceClient {
         ServiceSnapshot(
             online: online, checked: checked, state: state, savedNetworks: savedStore.sorted,
             mutationGeneration: mutationGeneration,
-            failureSerial: failureSerial, failures: failures)
+            failureSerial: failureSerial, failures: failures,
+            listenerRefused: listenerRefused)
     }
 
     /// Dedicated session for the local service: no disk cache, cookies or credential storage,
@@ -184,6 +194,8 @@ actor ServiceClient {
             syncClientConfig()
         }
         guard isInitialized else { return false }
+        // Queued mutations wait (as they do offline) until the listener is verified.
+        guard await listenerAllowed() else { return false }
         var posted = false
         while !postQueue.isEmpty {
             let item = postQueue.removeFirst()
@@ -228,6 +240,15 @@ actor ServiceClient {
         }
         guard isInitialized else {
             checked = true
+            notifyIfChanged()
+            return
+        }
+
+        guard await listenerAllowed() else {
+            // Not sending the token: report offline, keep the credentials, try again next cycle.
+            online = false
+            checked = true
+            savedStore.reload()
             notifyIfChanged()
             return
         }
@@ -303,6 +324,33 @@ actor ServiceClient {
         }
     }
 
+    /// Looks at who listens on the port before the token goes anywhere. `nobody` and `refused`
+    /// both mean "do not send"; only `refused` raises the flag the UI shows.
+    private func listenerAllowed() async -> Bool {
+        guard let verifier = listenerVerifier else { return true }
+        let check: ListenerCheck
+        if let cached = listenerCache, cached.port == port,
+            Date().timeIntervalSince(cached.at) < listenerCacheSeconds
+        {
+            check = cached.check
+        } else {
+            check = await verifier.verify(port: port)
+            listenerCache = (check, Date(), port)
+        }
+        switch check {
+        case .trusted:
+            listenerRefused = false
+            return true
+        case .nobody:
+            listenerRefused = false
+            return false
+        case .refused(let reason):
+            if !listenerRefused { NSLog("myZT: not sending the service token: %@", reason) }
+            listenerRefused = true
+            return false
+        }
+    }
+
     private var baseURL: String {
         let host = useIPv6 ? "[::1]" : "127.0.0.1"
         return "http://\(host):\(port)/"
@@ -337,6 +385,7 @@ actor ServiceClient {
             || checked != lastNotifiedChecked
             || saved != lastNotifiedSaved || mutationGeneration != lastNotifiedGeneration
             || failureSerial != lastNotifiedFailureSerial
+            || listenerRefused != lastNotifiedListenerRefused
         guard changed else { return }
         lastNotifiedState = state
         lastNotifiedOnline = online
@@ -344,6 +393,7 @@ actor ServiceClient {
         lastNotifiedSaved = saved
         lastNotifiedGeneration = mutationGeneration
         lastNotifiedFailureSerial = failureSerial
+        lastNotifiedListenerRefused = listenerRefused
         updateHandler?(snapshot)
     }
 }

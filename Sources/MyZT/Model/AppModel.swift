@@ -540,7 +540,9 @@ final class AppModel: ObservableObject {
             return Tile(
                 id: "connecting-overlay-service", kind: .info,
                 title: "Waiting for ZeroTier service…",
-                subtitle: "The local service is not responding",
+                subtitle: snapshot.listenerRefused
+                    ? "Unverified listener on the ZeroTier port; the token was not sent"
+                    : "The local service is not responding",
                 symbol: "hourglass", connecting: true, accent: .info)
         }
         guard case .network(let id) = currentScreen else { return nil }

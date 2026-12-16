@@ -141,4 +141,7 @@ struct ServiceSnapshot {
     /// The most recent failures (oldest first), each numbered, so none is lost when several
     /// happen before the model sees a snapshot.
     var failures: [MutationFailure] = []
+    /// True while the token is withheld because the service port is held by an unverified
+    /// listener (another user's process, or one that could not be identified).
+    var listenerRefused: Bool = false
 }

@@ -58,7 +58,8 @@ final class ServiceClientTests: XCTestCase {
     private func makeClient(elevator: TokenElevator? = nil) -> ServiceClient {
         ServiceClient(
             paths: paths, session: session, elevator: elevator,
-            savedStore: SavedNetworksStore(path: paths.savedNetworksPath))
+            savedStore: SavedNetworksStore(path: paths.savedNetworksPath),
+            listenerVerifier: nil)
     }
 
     private func serveOK(clock: Int = 1000, netStatus: String = "OK", allowDNS: Bool = false) {
@@ -137,6 +138,75 @@ final class ServiceClientTests: XCTestCase {
         await client.reconnect(legacy)
         let post = StubURLProtocol.requests.first { $0.httpMethod == "POST" }
         XCTAssertEqual(post.flatMap(StubURLProtocol.body(of:)), #"{"allowDNS":true}"#)
+    }
+
+    // MARK: Listener verification
+
+    private func makeVerifiedClient(_ verifier: ListenerVerifier) -> ServiceClient {
+        ServiceClient(
+            paths: paths, session: session, elevator: nil,
+            savedStore: SavedNetworksStore(path: paths.savedNetworksPath), listenerVerifier: verifier)
+    }
+
+    func testTrustedListenerGetsRequests() async {
+        write(paths.userTokenCandidates[0], "t")
+        serveOK()
+        let client = makeVerifiedClient(StubVerifier(.trusted))
+        await client.sync()
+        let snap = await client.snapshot
+        XCTAssertTrue(snap.online)
+        XCTAssertFalse(snap.listenerRefused)
+        XCTAssertFalse(StubURLProtocol.requests.isEmpty)
+    }
+
+    func testRefusedListenerNeverSeesTheToken() async {
+        write(paths.userTokenCandidates[0], "secret-token")
+        serveOK()
+        let client = makeVerifiedClient(StubVerifier(.refused("the listener runs as another user")))
+        await client.sync()
+        await client.join("8286ac0e4c123456")
+        let snap = await client.snapshot
+        XCTAssertTrue(StubURLProtocol.requests.isEmpty, "no request, so no token, may leave the app: \(StubURLProtocol.requests.map { "\($0.httpMethod ?? "?") \($0.url?.absoluteString ?? "")" })")
+        XCTAssertFalse(snap.online)
+        XCTAssertTrue(snap.checked)
+        XCTAssertTrue(snap.listenerRefused)
+    }
+
+    func testNobodyListeningIsPlainOffline() async {
+        write(paths.userTokenCandidates[0], "t")
+        serveOK()
+        let client = makeVerifiedClient(StubVerifier(.nobody))
+        await client.sync()
+        let snap = await client.snapshot
+        XCTAssertTrue(StubURLProtocol.requests.isEmpty)
+        XCTAssertFalse(snap.online)
+        XCTAssertFalse(snap.listenerRefused, "an absent service is not a trust problem")
+    }
+
+    func testRecoversWhenTheListenerBecomesTrusted() async throws {
+        write(paths.userTokenCandidates[0], "t")
+        serveOK()
+        let verifier = StubVerifier(.refused("the listener runs as another user"))
+        let client = makeVerifiedClient(verifier)
+        await client.sync()
+        verifier.set(.trusted)
+        try await Task.sleep(nanoseconds: 2_200_000_000) // let the cached refusal expire
+        await client.sync()
+        let snap = await client.snapshot
+        XCTAssertTrue(snap.online)
+        XCTAssertFalse(snap.listenerRefused)
+        XCTAssertEqual(StubURLProtocol.requests.first?.value(forHTTPHeaderField: "X-ZT1-Auth"), "t")
+    }
+
+    func testListenerIsCheckedOncePerInterval() async {
+        write(paths.userTokenCandidates[0], "t")
+        serveOK()
+        let verifier = StubVerifier(.trusted)
+        let client = makeVerifiedClient(verifier)
+        await client.sync()
+        await client.sync()
+        await client.join("8286ac0e4c123456")
+        XCTAssertEqual(verifier.calls, 1, "several requests within the interval share one check")
     }
 
     func testSnapshotNotCheckedBeforeFirstSync() async {
@@ -335,7 +405,8 @@ final class ServiceClientTests: XCTestCase {
         FileManager.default.createFile(atPath: blocker, contents: Data())
         let client = ServiceClient(
             paths: paths, session: session, elevator: nil,
-            savedStore: SavedNetworksStore(path: blocker + "/saved_networks.json"))
+            savedStore: SavedNetworksStore(path: blocker + "/saved_networks.json"),
+            listenerVerifier: nil)
         await client.sync()
         StubURLProtocol.requests = []
         await client.disconnectAndRemember("8286ac0e4c123456")
@@ -350,7 +421,8 @@ final class ServiceClientTests: XCTestCase {
         serveOK()
         let store = SavedNetworksStore(path: paths.savedNetworksPath)
         XCTAssertTrue(store.remember(SavedNetwork(id: "17d7a0472eabcdef", name: "corp", settings: "{}")))
-        let client = ServiceClient(paths: paths, session: session, elevator: nil, savedStore: store)
+        let client = ServiceClient(
+            paths: paths, session: session, elevator: nil, savedStore: store, listenerVerifier: nil)
         await client.sync()
         let dir = (paths.savedNetworksPath as NSString).deletingLastPathComponent
         try FileManager.default.setAttributes([.posixPermissions: 0o500], ofItemAtPath: dir)
