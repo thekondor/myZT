@@ -96,6 +96,27 @@ struct SavedNetwork: Equatable {
     var id: String
     var name: String
     var settings: String
+
+    static let settingFlags = ["allowManaged", "allowGlobal", "allowDefault", "allowDNS"]
+
+    /// Reduces a stored `settings` string to the four boolean permission flags. Older files (and
+    /// the official DesktopUI) keep the whole network JSON there, with addresses, routes, MAC,
+    /// interface name and SSO URLs that must neither be kept nor posted back. Anything that is
+    /// not a JSON object becomes `{}`.
+    static func normalizedSettings(_ raw: String) -> String {
+        guard let data = raw.data(using: .utf8),
+            let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any]
+        else { return "{}" }
+        var flags: [String: Bool] = [:]
+        for key in settingFlags {
+            // `as? Bool` also accepts 0/1 numbers, so check the value really is a JSON boolean.
+            if let n = obj[key] as? NSNumber, CFGetTypeID(n) == CFBooleanGetTypeID() {
+                flags[key] = n.boolValue
+            }
+        }
+        return (try? JSONSerialization.data(withJSONObject: flags, options: [.sortedKeys]))
+            .flatMap { String(data: $0, encoding: .utf8) } ?? "{}"
+    }
 }
 
 /// A queued POST/DELETE that the service refused (or that never reached it).

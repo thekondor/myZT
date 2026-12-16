@@ -53,6 +53,25 @@ enum PrivateFiles {
             attributes: [.posixPermissions: 0o700])
     }
 
+    /// True when `path` exists but is readable by anyone besides its owner, or is owned by someone
+    /// else (an elevated copy leaves root-owned files in the user's directory). `uid` is a
+    /// parameter so tests can stand in for a foreign owner.
+    static func needsTightening(_ path: String, uid: uid_t = getuid()) -> Bool {
+        guard let attrs = try? FileManager.default.attributesOfItem(atPath: path) else { return false }
+        let mode = (attrs[.posixPermissions] as? NSNumber)?.intValue ?? 0
+        let owner = (attrs[.ownerAccountID] as? NSNumber)?.uint32Value ?? uid
+        return mode & 0o077 != 0 || owner != uid
+    }
+
+    /// Rewrites a loose or foreign-owned file with the same bytes as an owner-only file of ours.
+    /// `chmod` would not do: we cannot change the mode of a root-owned file, but we can replace it
+    /// because the directory is ours. A failed rewrite leaves the file as it was.
+    static func tighten(_ path: String, uid: uid_t = getuid()) {
+        guard needsTightening(path, uid: uid), let data = FileManager.default.contents(atPath: path)
+        else { return }
+        if !write(data, to: path) { NSLog("myZT: could not make a credential file owner-only") }
+    }
+
     /// Writes `data` atomically and leaves the file at mode 0600. The temp file is created
     /// 0600 before any bytes land in it, so the content is never readable by other users.
     @discardableResult
@@ -86,8 +105,12 @@ enum TokenDiscovery {
         paths: ServicePaths,
         elevator: TokenElevator?,
         allowElevation: Bool,
-        rejectedToken: String? = nil
+        rejectedToken: String? = nil,
+        uid: uid_t = getuid()
     ) -> Credentials? {
+        // Caches written by older versions (or by the elevated copy) may be group-readable or
+        // root-owned; fix them before they are read.
+        for p in paths.userTokenCandidates { PrivateFiles.tighten(p, uid: uid) }
         var fallback: String?
         func usable(_ t: String?) -> String? {
             guard let t, !t.isEmpty else { return nil }

@@ -79,6 +79,60 @@ final class DiscoveryTests: XCTestCase {
         XCTAssertTrue(leftovers.isEmpty)
     }
 
+    private func chmod(_ path: String, _ mode: Int) {
+        try? FileManager.default.setAttributes([.posixPermissions: mode], ofItemAtPath: path)
+    }
+
+    func testLooseCachedTokenIsTightenedWithSameContent() {
+        for p in paths.userTokenCandidates {
+            write(p, "cached-token")
+            chmod(p, 0o640)
+        }
+        let creds = TokenDiscovery.discover(paths: paths, elevator: nil, allowElevation: false)
+        XCTAssertEqual(creds?.token, "cached-token")
+        for p in paths.userTokenCandidates {
+            XCTAssertEqual(mode(p), 0o600, "\(p) must be owner-only after discovery")
+            XCTAssertEqual(try? String(contentsOfFile: p, encoding: .utf8), "cached-token")
+        }
+    }
+
+    func testForeignOwnedCachedTokenIsReplaced() {
+        // Tests cannot create a root-owned file, so pretend the current user is someone else:
+        // the file then counts as foreign-owned and must be replaced by one of ours.
+        let p = paths.userTokenCandidates[0]
+        write(p, "cached-token\n")
+        chmod(p, 0o600)
+        let before = (try? FileManager.default.attributesOfItem(atPath: p))?[.systemFileNumber] as? NSNumber
+        let creds = TokenDiscovery.discover(
+            paths: paths, elevator: nil, allowElevation: false, uid: getuid() &+ 1)
+        XCTAssertEqual(creds?.token, "cached-token")
+        let after = (try? FileManager.default.attributesOfItem(atPath: p))?[.systemFileNumber] as? NSNumber
+        XCTAssertNotEqual(before, after, "the file must be replaced, not edited in place")
+        XCTAssertEqual(try? String(contentsOfFile: p, encoding: .utf8), "cached-token\n")
+        XCTAssertEqual(mode(p), 0o600)
+    }
+
+    func testPrivateCachedTokenIsNotRewritten() {
+        let p = paths.userTokenCandidates[0]
+        write(p, "cached-token")
+        chmod(p, 0o600)
+        let before = (try? FileManager.default.attributesOfItem(atPath: p))?[.systemFileNumber] as? NSNumber
+        _ = TokenDiscovery.discover(paths: paths, elevator: nil, allowElevation: false)
+        let after = (try? FileManager.default.attributesOfItem(atPath: p))?[.systemFileNumber] as? NSNumber
+        XCTAssertEqual(before, after)
+    }
+
+    func testTokenStillUsedWhenTighteningFails() {
+        let p = paths.userTokenCandidates[0]
+        write(p, "cached-token")
+        chmod(p, 0o644)
+        let dir = (p as NSString).deletingLastPathComponent
+        chmod(dir, 0o500) // temp file cannot be created, so the rewrite fails
+        defer { chmod(dir, 0o700) }
+        let creds = TokenDiscovery.discover(paths: paths, elevator: nil, allowElevation: false)
+        XCTAssertEqual(creds?.token, "cached-token")
+    }
+
     func testRejectedTokenIsSkippedEverywhere() {
         write(paths.userTokenCandidates[0], "stale")
         write(paths.globalTokenCandidates[0], "fresh")

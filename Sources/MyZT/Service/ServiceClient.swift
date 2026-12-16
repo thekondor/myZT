@@ -167,7 +167,7 @@ actor ServiceClient {
     }
 
     func reconnect(_ saved: SavedNetwork) async {
-        enqueuePost(path: "network/\(saved.id)", body: saved.settings.isEmpty ? "{}" : saved.settings,
+        enqueuePost(path: "network/\(saved.id)", body: SavedNetwork.normalizedSettings(saved.settings),
                     action: "reconnect")
         await tick()
     }

@@ -7,13 +7,21 @@ final class SavedNetworksStore {
     let path: String
     private(set) var entries: [String: SavedNetwork] = [:]
 
+    /// Set by `reload()` when the file parsed but held more than the allowlisted settings.
+    private var fileHasExtraFields = false
+
     init(path: String) {
         self.path = path
         reload()
+        migrateAtStartup()
     }
 
+    /// Entries are reduced to the permission flags in memory on every reload. The file itself is
+    /// rewritten only at startup (and by our own saves): it is shared with DesktopUI, and
+    /// rewriting on every sync would fight it if it writes the full form again.
     func reload() {
         entries = [:]
+        fileHasExtraFields = false
         guard let data = FileManager.default.contents(atPath: path),
             let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any]
         else { return }
@@ -22,11 +30,24 @@ final class SavedNetworksStore {
                 let id = dict["id"] as? String, id.count == NetworkID.length,
                     id.allSatisfy({ $0.isHexDigit })
             else { continue }
+            let rawSettings = dict["settings"] as? String ?? ""
+            let settings = SavedNetwork.normalizedSettings(rawSettings)
+            if settings != rawSettings && !(rawSettings.isEmpty && settings == "{}") {
+                fileHasExtraFields = true
+            }
             entries[key] = SavedNetwork(
-                id: id,
-                name: dict["name"] as? String ?? "",
-                settings: dict["settings"] as? String ?? "")
+                id: id, name: dict["name"] as? String ?? "", settings: settings)
         }
+    }
+
+    /// Makes an existing file owner-only and drops legacy fields from it, once per launch.
+    /// A file that did not parse is left alone: rewriting it would erase what is there.
+    private func migrateAtStartup() {
+        let parsed = FileManager.default.contents(atPath: path)
+            .flatMap { try? JSONSerialization.jsonObject(with: $0) as? [String: Any] } != nil
+        guard parsed, fileHasExtraFields || PrivateFiles.needsTightening(path) else { return }
+        if !persist() { NSLog("myZT: could not tighten the saved networks file") }
+        fileHasExtraFields = false
     }
 
     var sorted: [SavedNetwork] {
@@ -37,6 +58,8 @@ final class SavedNetworksStore {
     @discardableResult
     func remember(_ network: SavedNetwork) -> Bool {
         let previous = entries[network.id]
+        var network = network
+        network.settings = SavedNetwork.normalizedSettings(network.settings)
         entries[network.id] = network
         if persist() { return true }
         entries[network.id] = previous

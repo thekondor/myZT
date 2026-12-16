@@ -126,6 +126,19 @@ final class ServiceClientTests: XCTestCase {
         XCTAssertEqual(StubURLProtocol.body(of: posts.first!), "{\"allowDNS\": true}")
     }
 
+    func testReconnectPostsOnlyPermissionFlags() async {
+        write(paths.userTokenCandidates[0], "t")
+        serveOK()
+        let client = makeClient()
+        await client.sync()
+        let legacy = SavedNetwork(
+            id: "17d7a0472eabcdef", name: "corp",
+            settings: #"{"allowDNS":true,"assignedAddresses":["10.147.19.2/24"],"authenticationURL":"https://sso.example/x","mac":"7a:3f:90:1c:e2:4d"}"#)
+        await client.reconnect(legacy)
+        let post = StubURLProtocol.requests.first { $0.httpMethod == "POST" }
+        XCTAssertEqual(post.flatMap(StubURLProtocol.body(of:)), #"{"allowDNS":true}"#)
+    }
+
     func testSnapshotNotCheckedBeforeFirstSync() async {
         let client = makeClient()
         let snap = await client.snapshot

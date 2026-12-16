@@ -22,7 +22,7 @@ final class SavedNetworksTests: XCTestCase {
 
     func testDisconnectCaptureRoundTrip() {
         let store = SavedNetworksStore(path: path)
-        let settings = #"{"allowDefault":true,"allowManaged":true,"id":"8286ac0e4c123456"}"#
+        let settings = #"{"allowDefault":true,"allowManaged":true}"#
         store.remember(SavedNetwork(id: "8286ac0e4c123456", name: "home-lab", settings: settings))
 
         let reloaded = SavedNetworksStore(path: path)
@@ -78,6 +78,92 @@ final class SavedNetworksTests: XCTestCase {
         let store = SavedNetworksStore(path: blocker + "/saved_networks.json")
         XCTAssertFalse(store.remember(SavedNetwork(id: "8286ac0e4c123456", name: "a", settings: "{}")))
         XCTAssertTrue(store.sorted.isEmpty)
+    }
+
+    // MARK: Legacy settings and file modes
+
+    private let fat = """
+    {"allowDNS":true,"allowDefault":false,"allowGlobal":false,"allowManaged":true,\
+    "assignedAddresses":["10.147.19.2/24"],"authenticationURL":"https://sso.example/login",\
+    "dns":{"domain":"corp.example","servers":["10.0.0.2"]},"mac":"7a:3f:90:1c:e2:4d",\
+    "portDeviceName":"feth1234","routes":[{"target":"10.147.19.0/24"}],"status":"OK","id":"17d7a0472eabcdef"}
+    """
+
+    private func writeFile(_ entries: [(String, String)], mode: Int) throws {
+        var obj: [String: Any] = [:]
+        for (id, settings) in entries { obj[id] = ["id": id, "name": "n", "settings": settings] }
+        let data = try JSONSerialization.data(withJSONObject: obj)
+        try data.write(to: URL(fileURLWithPath: path))
+        try FileManager.default.setAttributes([.posixPermissions: mode], ofItemAtPath: path)
+    }
+
+    private func mode(_ p: String) -> Int {
+        ((try? FileManager.default.attributesOfItem(atPath: p))?[.posixPermissions] as? NSNumber)?.intValue ?? -1
+    }
+
+    func testNormalizedSettingsKeepsOnlyBooleanFlags() throws {
+        let out = SavedNetwork.normalizedSettings(fat)
+        XCTAssertEqual(out, #"{"allowDefault":false,"allowDNS":true,"allowGlobal":false,"allowManaged":true}"#)
+    }
+
+    func testNormalizedSettingsPartialNonBooleanAndInvalid() {
+        XCTAssertEqual(SavedNetwork.normalizedSettings(#"{"allowDNS":true}"#), #"{"allowDNS":true}"#)
+        XCTAssertEqual(SavedNetwork.normalizedSettings(#"{"allowDNS":1,"allowGlobal":"yes"}"#), "{}",
+                       "numbers and strings are not booleans")
+        XCTAssertEqual(SavedNetwork.normalizedSettings("not json"), "{}")
+        XCTAssertEqual(SavedNetwork.normalizedSettings("[1,2]"), "{}")
+        XCTAssertEqual(SavedNetwork.normalizedSettings(""), "{}")
+    }
+
+    func testLegacyFileIsSlimmedAndTightenedAtStartup() throws {
+        try writeFile([("17d7a0472eabcdef", fat)], mode: 0o640)
+        let store = SavedNetworksStore(path: path)
+        XCTAssertEqual(store.sorted.first?.settings,
+                       #"{"allowDefault":false,"allowDNS":true,"allowGlobal":false,"allowManaged":true}"#)
+        XCTAssertEqual(mode(path), 0o600)
+        let onDisk = try String(contentsOfFile: path, encoding: .utf8)
+        for leaked in ["10.147.19.2", "sso.example", "corp.example", "7a:3f:90", "feth1234"] {
+            XCTAssertFalse(onDisk.contains(leaked), "\(leaked) must be gone from the file")
+        }
+    }
+
+    func testLooseModeAloneIsTightenedAtStartup() throws {
+        try writeFile([("17d7a0472eabcdef", #"{"allowDNS":true}"#)], mode: 0o644)
+        _ = SavedNetworksStore(path: path)
+        XCTAssertEqual(mode(path), 0o600)
+    }
+
+    func testPrivateCleanFileIsNotRewritten() throws {
+        try writeFile([("17d7a0472eabcdef", #"{"allowDNS":true}"#)], mode: 0o600)
+        let past = Date(timeIntervalSinceNow: -3600)
+        try FileManager.default.setAttributes([.modificationDate: past], ofItemAtPath: path)
+        _ = SavedNetworksStore(path: path)
+        let after = (try FileManager.default.attributesOfItem(atPath: path))[.modificationDate] as? Date
+        XCTAssertEqual(after?.timeIntervalSince1970 ?? 0, past.timeIntervalSince1970, accuracy: 1)
+    }
+
+    func testCorruptFileIsNotRewrittenAtStartup() throws {
+        try "not json".write(toFile: path, atomically: true, encoding: .utf8)
+        try FileManager.default.setAttributes([.posixPermissions: 0o644], ofItemAtPath: path)
+        _ = SavedNetworksStore(path: path)
+        XCTAssertEqual(try String(contentsOfFile: path, encoding: .utf8), "not json")
+    }
+
+    func testFatRewriteWhileRunningIsHeldSlimInMemoryAndNotRewritten() throws {
+        try writeFile([("17d7a0472eabcdef", #"{"allowDNS":true}"#)], mode: 0o600)
+        let store = SavedNetworksStore(path: path)
+        try writeFile([("17d7a0472eabcdef", fat)], mode: 0o640)
+        store.reload()
+        XCTAssertEqual(store.sorted.first?.settings,
+                       #"{"allowDefault":false,"allowDNS":true,"allowGlobal":false,"allowManaged":true}"#)
+        XCTAssertEqual(mode(path), 0o640, "reload must not rewrite a file DesktopUI owns the format of")
+        XCTAssertTrue(try String(contentsOfFile: path, encoding: .utf8).contains("sso.example"))
+    }
+
+    func testRememberStoresOnlyFlags() throws {
+        let store = SavedNetworksStore(path: path)
+        XCTAssertTrue(store.remember(SavedNetwork(id: "17d7a0472eabcdef", name: "n", settings: fat)))
+        XCTAssertFalse(try String(contentsOfFile: path, encoding: .utf8).contains("sso.example"))
     }
 
     func testForgetReportsWriteFailureAndKeepsEntry() throws {
