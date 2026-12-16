@@ -4,11 +4,31 @@
 import AppKit
 import UserNotifications
 
-enum Clipboard {
-    static func copy(_ string: String) {
-        NSPasteboard.general.clearContents()
-        NSPasteboard.general.setString(string, forType: .string)
+/// Where copy tiles put their text. Injected so automated runs never touch the user's pasteboard
+/// (clipboard managers and synced clipboards would see test values and real addresses).
+protocol ClipboardWriting: AnyObject {
+    func copy(_ string: String)
+}
+
+final class SystemClipboard: ClipboardWriting {
+    private let pasteboard: NSPasteboard
+
+    /// `pasteboard` defaults to the general one; tests pass a uniquely named pasteboard.
+    init(pasteboard: NSPasteboard = .general) {
+        self.pasteboard = pasteboard
     }
+
+    func copy(_ string: String) {
+        pasteboard.clearContents()
+        pasteboard.setString(string, forType: .string)
+    }
+}
+
+/// Keeps copies in memory. Used by both self-test modes and the screenshot run.
+final class RecordingClipboard: ClipboardWriting {
+    private(set) var copied: [String] = []
+    var last: String? { copied.last }
+    func copy(_ string: String) { copied.append(string) }
 }
 
 enum NotificationAuthorization: Equatable {

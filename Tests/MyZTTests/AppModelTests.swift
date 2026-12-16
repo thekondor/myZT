@@ -881,6 +881,28 @@ final class AppModelTests: XCTestCase {
         XCTAssertNil(SSOLink.validated(""))
     }
 
+    func testSSOTileShowsHostBeforeOpening() {
+        let authNW = network(status: "AUTHENTICATION_REQUIRED", authURL: "https://login.example.org/sso?x=1")
+        seed(onlineSnapshot(networks: [authNW]))
+        let root = model.visibleTiles.first { $0.id == "sso-root-8286ac0e4c123456" }
+        XCTAssertEqual(root?.subtitle, "login.example.org")
+        model.push(.network(id: "8286ac0e4c123456"))
+        let tile = model.visibleTiles.first { $0.id == "sso-8286ac0e4c123456" }
+        XCTAssertEqual(tile?.subtitle, "login.example.org")
+    }
+
+    func testSSOTileShowsNoHostForRefusedLinks() {
+        for bad in ["http://login.example.org/x", "https://user:pw@login.example.org/x", "file:///etc/hosts"] {
+            let authNW = network(status: "AUTHENTICATION_REQUIRED", authURL: bad)
+            seed(onlineSnapshot(networks: [authNW]))
+            model.resetToRoot()
+            model.push(.network(id: "8286ac0e4c123456"))
+            let tile = model.visibleTiles.first { $0.id == "sso-8286ac0e4c123456" }
+            XCTAssertEqual(tile?.subtitle, "Link not allowed", bad)
+            XCTAssertFalse(tile?.subtitle.contains("login.example.org") == true, bad)
+        }
+    }
+
     func testUnsafeSSOLinkIsRefusedWithToast() {
         let authNW = network(status: "AUTHENTICATION_REQUIRED", authURL: "file:///Applications/Calculator.app")
         seed(onlineSnapshot(networks: [authNW]))

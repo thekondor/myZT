@@ -36,13 +36,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         } else {
             backend = LiveBackend()
         }
+        // Automated runs (either self-test mode, screenshots) keep copies in memory: the real
+        // pasteboard must stay the user's, and real addresses must not reach clipboard managers.
+        let clipboard: ClipboardWriting = hermetic || CommandLine.arguments.contains("--selftest")
+            ? RecordingClipboard() : SystemClipboard()
         if hermetic {
             // Never touch the real Notification Center or the user's saved preferences.
             model = AppModel(backend: backend, notifier: RecordingNotifier(),
-                             preferences: InMemoryPreferences())
+                             preferences: InMemoryPreferences(), clipboard: clipboard)
         } else {
             model = AppModel(backend: backend, notifier: LiveNotifier(),
-                             preferences: UserDefaultsPreferences())
+                             preferences: UserDefaultsPreferences(), clipboard: clipboard)
         }
         panelController = PanelController(model: model)
         // Automated runs must not take the user's keyboard focus.

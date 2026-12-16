@@ -12,11 +12,12 @@ final class StubVerifier: ListenerVerifier, @unchecked Sendable {
     init(_ result: ListenerCheck) { self.result = result }
     var calls: Int { lock.lock(); defer { lock.unlock() }; return count }
     func set(_ r: ListenerCheck) { lock.lock(); result = r; lock.unlock() }
-    func verify(port: UInt16) async -> ListenerCheck {
+    private func next() -> ListenerCheck {
         lock.lock(); defer { lock.unlock() }
         count += 1
         return result
     }
+    func verify(port: UInt16) async -> ListenerCheck { next() }
 }
 
 final class NetstatParserTests: XCTestCase {

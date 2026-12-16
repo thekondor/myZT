@@ -11,6 +11,10 @@ final class SelfTest {
     private var failures = 0
     private let testNetworkID = "1234567890abcdef"
 
+    /// What the model's clipboard last received. Both modes run on an in-memory clipboard, so
+    /// the user's pasteboard is never read or written here.
+    private var copied: String? { (model.clipboard as? RecordingClipboard)?.last }
+
     /// `hermetic` runs everything, including mutations, against the fake service.
     /// `liveSmoke` only observes the real service and never mutates it.
     enum Mode {
@@ -114,14 +118,28 @@ final class SelfTest {
         return count
     }
 
-    private func pixelDrift(_ view: NSView, over seconds: TimeInterval) async -> Int {
+    private func capture(_ view: NSView) -> NSBitmapImageRep? {
         guard view.bounds.width > 0, view.bounds.height > 0,
-              let ra = view.bitmapImageRepForCachingDisplay(in: view.bounds) else { return -1 }
-        view.cacheDisplay(in: view.bounds, to: ra)
-        try? await Task.sleep(nanoseconds: UInt64(seconds * 1_000_000_000))
-        guard let rb = view.bitmapImageRepForCachingDisplay(in: view.bounds) else { return -1 }
-        view.cacheDisplay(in: view.bounds, to: rb)
-        return differingPixels(ra, rb)
+              let rep = view.bitmapImageRepForCachingDisplay(in: view.bounds) else { return nil }
+        view.cacheDisplay(in: view.bounds, to: rep)
+        return rep
+    }
+
+    /// Largest pixel difference between the first frame and any later one, over `seconds`.
+    /// The pulse is a sine with a 3 s period, so two samples can land on equal phases (symmetric
+    /// around a peak) and look identical. Any window of half a period or more always contains
+    /// frames at different phases, so the span must stay at 1.5 s or longer.
+    private func pixelDrift(_ view: NSView, over seconds: TimeInterval = 1.5, frames: Int = 7) async -> Int {
+        guard frames >= 2, let first = capture(view) else { return -1 }
+        var maxDrift = 0
+        for _ in 1..<frames {
+            try? await Task.sleep(nanoseconds: UInt64(seconds / Double(frames - 1) * 1_000_000_000))
+            guard let next = capture(view) else { return -1 }
+            let drift = differingPixels(first, next)
+            if drift < 0 { return -1 }
+            maxDrift = max(maxDrift, drift)
+        }
+        return maxDrift
     }
 
     private func hostedTile(_ tile: Tile, selected: Bool) -> NSView {
@@ -146,6 +164,7 @@ final class SelfTest {
     func run() async {
         NSLog("SELFTEST begin mode=%@", fake == nil ? "live-smoke" : "hermetic")
 
+        check("clipboard-is-in-memory", model.clipboard is RecordingClipboard)
         await wait("service-online") { self.model.snapshot.online }
         let snap = model.snapshot
         // Live mode observes the user's real node: log counts only, never identifiers or names.
@@ -285,8 +304,7 @@ final class SelfTest {
             try? await Task.sleep(nanoseconds: 300_000_000) // let any scrim fade-out finish
             let copyIDIndex = model.visibleTiles.firstIndex { $0.id == "copy-id-\(real.id)" } ?? 0
             model.selectedIndex = copyIDIndex
-            NSPasteboard.general.clearContents()
-            NSPasteboard.general.setString("zoom-sentinel", forType: .string)
+            model.clipboard.copy("zoom-sentinel")
             var plainBrightness = -1.0
             if let hosting = panel.contentViewForTesting {
                 hosting.layoutSubtreeIfNeeded()
@@ -296,7 +314,7 @@ final class SelfTest {
             try? await Task.sleep(nanoseconds: 400_000_000)
             check("enter-zooms-status-tile", model.zoomedTileID == "copy-id-\(real.id)")
             check("zoom-first-enter-no-copy",
-                  NSPasteboard.general.string(forType: .string) == "zoom-sentinel")
+                  copied == "zoom-sentinel")
             if let hosting = panel.contentViewForTesting {
                 hosting.layoutSubtreeIfNeeded()
                 let zoomBrightness = meanBrightness(hosting)
@@ -332,7 +350,7 @@ final class SelfTest {
             sendKey(36)
             try? await Task.sleep(nanoseconds: 300_000_000)
             check("enter-executes-selected-action",
-                  NSPasteboard.general.string(forType: .string) == real.id)
+                  copied == real.id)
             check("copy-unzooms", model.zoomedTileID == nil)
             check("copy-toast-shown", model.toast == "Network ID copied")
             try? await Task.sleep(nanoseconds: 2_000_000_000)
@@ -346,7 +364,7 @@ final class SelfTest {
                     model.execute(addrTile)
                     model.execute(addrTile)
                     let expected = real.assignedAddresses[0].split(separator: "/").first.map(String.init) ?? ""
-                    check("copy-address-strips-prefix", NSPasteboard.general.string(forType: .string) == expected)
+                    check("copy-address-strips-prefix", copied == expected)
                 }
                 model.pop()
             }
@@ -361,7 +379,7 @@ final class SelfTest {
             model.execute(nodeTile)
             model.execute(nodeTile)
             check("copy-node-address",
-                  NSPasteboard.general.string(forType: .string) == snap.state.status?.address)
+                  copied == snap.state.status?.address)
         }
 
         if let fake { await runLifecycle(fake) }
@@ -438,7 +456,7 @@ final class SelfTest {
         try? await Task.sleep(nanoseconds: 400_000_000) // let the scrim fade-out finish
         if let hosting = panel.contentViewForTesting {
             hosting.layoutSubtreeIfNeeded()
-            let drift = await pixelDrift(hosting, over: 0.6)
+            let drift = await pixelDrift(hosting)
             NSLog("SELFTEST service-wait-pulse drift=%d", drift)
             check("service-wait-tile-pulses", drift > 50, "drift=\(drift)")
         }
@@ -820,7 +838,7 @@ final class SelfTest {
         if let hosting = panel.contentViewForTesting {
             hosting.layoutSubtreeIfNeeded()
             plainRootBrightness = meanBrightness(hosting)
-            let drift = await pixelDrift(hosting, over: 0.6)
+            let drift = await pixelDrift(hosting)
             NSLog("SELFTEST connecting-pulse drift=%d", drift)
             check("connecting-tile-pulses", drift > 50, "drift=\(drift)")
         }

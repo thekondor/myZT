@@ -247,14 +247,17 @@ final class AppModel: ObservableObject {
 
     let backend: ServiceBackend
     let notifier: Notifier
+    let clipboard: ClipboardWriting
     private let preferences: PreferencesStore
     var requestHide: () -> Void = {}
     var requestFocusInput: () -> Void = {}
 
     init(backend: ServiceBackend, notifier: Notifier,
-         preferences: PreferencesStore = InMemoryPreferences()) {
+         preferences: PreferencesStore = InMemoryPreferences(),
+         clipboard: ClipboardWriting = SystemClipboard()) {
         self.backend = backend
         self.notifier = notifier
+        self.clipboard = clipboard
         self.preferences = preferences
         enabledNotifications = Set(NotificationEvent.allCases.filter {
             preferences.bool(forKey: $0.defaultsKey)
@@ -716,7 +719,7 @@ final class AppModel: ObservableObject {
                 actions.append(Tile(
                     id: "sso-root-\(nw.id)", kind: .sso(id: nw.id),
                     title: "\(nw.id)  Open SSO Login URL...",
-                    subtitle: nw.name.nonEmpty ?? "Authentication required",
+                    subtitle: ssoDestinationNote(nw.authenticationURL),
                     symbol: "person.badge.key", accent: .warn))
             }
         }
@@ -782,7 +785,8 @@ final class AppModel: ObservableObject {
         if nw.status == "AUTHENTICATION_REQUIRED" && !nw.authenticationURL.isEmpty {
             tiles.append(Tile(
                 id: "sso-\(id)", kind: .sso(id: id), title: "Open SSO Login URL...",
-                subtitle: "Authenticate in your browser", symbol: "person.badge.key", accent: .warn))
+                subtitle: ssoDestinationNote(nw.authenticationURL),
+                symbol: "person.badge.key", accent: .warn))
         }
         if !nw.mac.isEmpty {
             tiles.append(infoTile("eth-\(id)", "Ethernet: \(nw.mac)", "Virtual interface MAC"))
@@ -1010,8 +1014,16 @@ final class AppModel: ObservableObject {
         }
     }
 
+    /// Where an SSO tile will send the browser, shown before it is executed. The link comes from
+    /// the network's controller, so the host is worth seeing. Just the host, no wording around
+    /// it: the tile truncates, and a cut-off suffix would hide the part that matters. A link the
+    /// open path would refuse shows no host.
+    private func ssoDestinationNote(_ url: String) -> String {
+        SSOLink.validated(url)?.host ?? "Link not allowed"
+    }
+
     private func copyWithToast(_ string: String, _ message: String) {
-        Clipboard.copy(string)
+        clipboard.copy(string)
         showToast(message)
     }
 
