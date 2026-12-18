@@ -60,8 +60,11 @@ enum TileKind: Equatable {
     case about
     case settings
     case setting(NotificationEvent)
+    case startAtLogin
     /// Only used as a confirmation: notifications are blocked, offer System Settings.
     case blockedNotifications
+    /// Only used as a confirmation: the login item needs approval, offer Login Items settings.
+    case blockedLoginItem
     case quit
     case network(id: String)
     case joining(id: String)
@@ -69,6 +72,8 @@ enum TileKind: Equatable {
     case sso(id: String)
     case toggle(id: String, field: ToggleField)
     case copyNetworkID(id: String)
+    case copyEthernetAddress(id: String)
+    case copyDeviceName(id: String)
     case info
     case addresses(id: String)
     case routes(id: String)
@@ -78,12 +83,12 @@ enum TileKind: Equatable {
     case reconnect(id: String)
     case forget(id: String)
     case waiting
-    case noNetworks
 
     var role: TileRole {
         switch self {
-        case .info, .waiting, .noNetworks, .joining,
-             .copyNodeAddress, .copyNetworkID, .copyAddressItem, .copyRouteItem:
+        case .info, .waiting, .joining,
+             .copyNodeAddress, .copyNetworkID, .copyEthernetAddress, .copyDeviceName,
+             .copyAddressItem, .copyRouteItem:
             return .status
         default: return .action
         }
@@ -91,9 +96,15 @@ enum TileKind: Equatable {
 
     var isCopy: Bool {
         switch self {
-        case .copyNodeAddress, .copyNetworkID, .copyAddressItem, .copyRouteItem: return true
+        case .copyNodeAddress, .copyNetworkID, .copyEthernetAddress, .copyDeviceName,
+             .copyAddressItem, .copyRouteItem: return true
         default: return false
         }
+    }
+
+    var isSavedNetwork: Bool {
+        if case .savedNetwork = self { return true }
+        return false
     }
 }
 
@@ -110,10 +121,15 @@ struct Tile: Identifiable, Equatable {
     var pending: Bool = false
     var connecting: Bool = false
     var accent: TileAccent = .neutral
+    /// Extra fuzzy-search terms that are not part of the visible label.
+    var searchKeywords: [String] = []
+    /// Render the title after its first word in a monospaced face (network names).
+    var monoTitleSuffix: Bool = false
     /// Shown as a clickable line when the tile is zoomed (the subtitle line equal to its absolute string).
     var link: URL?
 
     var role: TileRole { kind.role }
+    var searchTexts: [String] { [title, subtitle] + searchKeywords }
 }
 
 struct TileSection: Identifiable {
@@ -185,7 +201,7 @@ struct Confirmation: Equatable {
     var confirmLabel: String {
         switch kind {
         case .forget: return "Forget"
-        case .blockedNotifications: return "Open Settings"
+        case .blockedNotifications, .blockedLoginItem: return "Open Settings"
         default: return "Disconnect"
         }
     }
@@ -248,20 +264,26 @@ final class AppModel: ObservableObject {
     let backend: ServiceBackend
     let notifier: Notifier
     let clipboard: ClipboardWriting
+    let loginItem: LoginItemManaging
     private let preferences: PreferencesStore
+    /// The real system login-item state; the Start at Login toggle displays this, never a preference.
+    @Published private(set) var loginItemState: LoginItemState = .notRegistered
     var requestHide: () -> Void = {}
     var requestFocusInput: () -> Void = {}
 
     init(backend: ServiceBackend, notifier: Notifier,
          preferences: PreferencesStore = InMemoryPreferences(),
-         clipboard: ClipboardWriting = SystemClipboard()) {
+         clipboard: ClipboardWriting = SystemClipboard(),
+         loginItem: LoginItemManaging = LiveLoginItemManager()) {
         self.backend = backend
         self.notifier = notifier
         self.clipboard = clipboard
+        self.loginItem = loginItem
         self.preferences = preferences
         enabledNotifications = Set(NotificationEvent.allCases.filter {
             preferences.bool(forKey: $0.defaultsKey)
         })
+        loginItemState = loginItem.state
         backend.onSnapshot = { [weak self] snapshot in
             self?.apply(snapshot)
         }
@@ -308,6 +330,7 @@ final class AppModel: ObservableObject {
         if case .network(let id) = screen {
             connectingOverlay = isConnecting(id)
         }
+        if case .settings = screen { refreshLoginItemState() }
         selectedIndex = firstSelectableIndex()
     }
 
@@ -336,6 +359,7 @@ final class AppModel: ObservableObject {
         connectingOverlay = false
         toast = nil
         serviceWaitPending = true
+        refreshLoginItemState()
         raiseServiceWaitOverlayIfNeeded()
         selectedIndex = firstSelectableIndex()
     }
@@ -373,6 +397,8 @@ final class AppModel: ObservableObject {
             pop()
         case .blockedNotifications:
             notifier.openSystemNotificationSettings() // the toggle is turned on again by the user afterwards
+        case .blockedLoginItem:
+            loginItem.openSystemSettingsLoginItems() // the toggle is turned on again by the user afterwards
         default:
             break
         }
@@ -450,6 +476,48 @@ final class AppModel: ObservableObject {
         }
         confirmationFocus = .confirm
         pendingConfirmation = Confirmation(kind: .blockedNotifications)
+    }
+
+    // MARK: Start at Login
+
+    func refreshLoginItemState() {
+        loginItemState = loginItem.state
+    }
+
+    var isLoginItemEnabled: Bool { loginItemState == .enabled }
+
+    /// Flips Start at Login against the real system registration. Enabling may need user approval
+    /// in System Settings; the toggle only shows On when the registration is actually enabled.
+    func toggleLoginItem() {
+        refreshLoginItemState()
+        switch loginItemState {
+        case .enabled:
+            do { try loginItem.unregister() } catch {
+                showToast("Could not disable Start at Login: \(error.localizedDescription)")
+            }
+            refreshLoginItemState()
+        case .unavailable:
+            showToast("Start at Login requires the myZT app bundle")
+        case .notRegistered, .requiresApproval:
+            do { try loginItem.register() } catch {
+                showToast("Could not enable Start at Login: \(error.localizedDescription)")
+                refreshLoginItemState()
+                return
+            }
+            refreshLoginItemState()
+            if loginItemState == .requiresApproval { offerLoginItemApproval() }
+        }
+    }
+
+    /// The login item needs approval: ask whether to open Login Items settings. Never replaces a
+    /// dialog the user already has open; falls back to a toast then.
+    private func offerLoginItemApproval() {
+        guard joinDialog == nil, pendingConfirmation == nil else {
+            showToast("Login item needs approval in System Settings > Login Items")
+            return
+        }
+        confirmationFocus = .confirm
+        pendingConfirmation = Confirmation(kind: .blockedLoginItem)
     }
 
     /// One router for network events: toast while the panel is visible; otherwise a system
@@ -532,6 +600,11 @@ final class AppModel: ObservableObject {
                 id: "confirm-blocked-notifications", kind: .info, title: "Notifications are blocked",
                 subtitle: "Allow myZT in System Settings > Notifications, then turn this on again.",
                 symbol: "bell.slash", accent: .danger)
+        case .blockedLoginItem:
+            return Tile(
+                id: "confirm-blocked-login-item", kind: .info, title: "Login item needs approval",
+                subtitle: "Allow myZT in System Settings > Login Items, then turn this on again.",
+                symbol: "power.circle", accent: .danger)
         default:
             return nil
         }
@@ -591,7 +664,7 @@ final class AppModel: ObservableObject {
             var bestIndex: Int?
             var bestScore = Int.min
             for (index, tile) in tiles.enumerated() where !tile.disabled {
-                guard let score = Fuzzy.bestScore(query: query, texts: [tile.title, tile.subtitle]) else { continue }
+                guard let score = Fuzzy.bestScore(query: query, texts: tile.searchTexts) else { continue }
                 if score > bestScore {
                     bestScore = score
                     bestIndex = index
@@ -617,9 +690,9 @@ final class AppModel: ObservableObject {
             let tiles = rootTiles()
             sections = [
                 TileSection(id: "networks", label: snapshot.online ? "NETWORKS" : "SERVICE",
-                            role: .action, tiles: tiles.filter(\.pinned)),
+                            role: .action, tiles: tiles.filter { $0.pinned || $0.kind.isSavedNetwork }),
                 TileSection(id: "actions", label: "ACTIONS",
-                            role: .action, tiles: tiles.filter { !$0.pinned && $0.role == .action }),
+                            role: .action, tiles: tiles.filter { !$0.pinned && !$0.kind.isSavedNetwork && $0.role == .action }),
                 TileSection(id: "status", label: "STATUS",
                             role: .status, tiles: tiles.filter { !$0.pinned && $0.role == .status }),
             ]
@@ -644,13 +717,22 @@ final class AppModel: ObservableObject {
             sections = [TileSection(id: "status", label: "STATUS",
                                     role: .status, tiles: aboutTiles())]
         case .settings:
-            sections = [TileSection(id: "notifications", label: "NOTIFICATIONS",
-                                    role: .action, tiles: settingsTiles())]
+            sections = [
+                TileSection(id: "startup", label: "STARTUP",
+                            role: .action, tiles: startupTiles()),
+                TileSection(id: "notifications", label: "NOTIFICATIONS",
+                            role: .action, tiles: settingsTiles()),
+            ]
         }
         return sections.filter { !$0.tiles.isEmpty }
     }
 
     var visibleTiles: [Tile] { visibleSections.flatMap(\.tiles) }
+
+    /// The tile under the keyboard selection, or nil when the index is out of range.
+    var selectedTile: Tile? {
+        visibleTiles.indices.contains(selectedIndex) ? visibleTiles[selectedIndex] : nil
+    }
 
     var pinnedTiles: [Tile] { visibleTiles.filter(\.pinned) }
     var actionTiles: [Tile] { visibleTiles.filter { !$0.pinned } }
@@ -668,12 +750,6 @@ final class AppModel: ObservableObject {
                 symbol: "antenna.radiowaves.left.and.right.slash",
                 pinned: true, disabled: true, connecting: true, accent: .warn))
         } else {
-            if networks.isEmpty && joiningIDs.isEmpty {
-                pinned.append(Tile(
-                    id: "no-networks", kind: .noNetworks, title: "(no networks joined)",
-                    subtitle: "Type a 16-digit network ID to join",
-                    symbol: "plus.circle.dashed", pinned: true, disabled: true))
-            }
             let scored = networks.map { nw -> (ZTNetwork, Int) in
                 let texts = [nw.name, nw.id] + nw.assignedAddresses
                 let score = Fuzzy.bestScore(query: query, texts: texts) ?? -1
@@ -709,12 +785,23 @@ final class AppModel: ObservableObject {
                 id: "join-prompt", kind: .joinPrompt, title: "Join New Network...",
                 subtitle: "Type a 16-digit network ID", symbol: "plus.rectangle.on.rectangle"))
             let joinedIDs = Set(networks.map(\.id))
-            for saved in snapshot.savedNetworks where !joinedIDs.contains(saved.id) {
-                actions.append(Tile(
-                    id: "saved-\(saved.id)", kind: .savedNetwork(id: saved.id),
-                    title: saved.name.nonEmpty ?? saved.id, subtitle: saved.id,
-                    symbol: "externaldrive.badge.timemachine", accent: .info))
-            }
+            let disconnected: [(tile: Tile, score: Int)] = snapshot.savedNetworks
+                .filter { !joinedIDs.contains($0.id) }
+                .map { saved in
+                    let tile = Tile(
+                        id: "saved-\(saved.id)", kind: .savedNetwork(id: saved.id),
+                        title: "Network \(saved.name.nonEmpty ?? saved.id)",
+                        subtitle: "\(saved.id)  ·  Disconnected",
+                        symbol: "arrow.uturn.forward.circle", accent: .info,
+                        searchKeywords: ["connect", "network"], monoTitleSuffix: true)
+                    let score = Fuzzy.bestScore(query: query, texts: tile.searchTexts) ?? -1
+                    return (tile, score)
+                }
+                .sorted { a, b in
+                    if a.score != b.score { return a.score > b.score }
+                    return a.tile.id < b.tile.id
+                }
+            actions.append(contentsOf: disconnected.map(\.tile))
             for nw in networks where nw.status == "AUTHENTICATION_REQUIRED" && !nw.authenticationURL.isEmpty {
                 actions.append(Tile(
                     id: "sso-root-\(nw.id)", kind: .sso(id: nw.id),
@@ -736,7 +823,7 @@ final class AppModel: ObservableObject {
         if !query.isEmpty {
             actions = actions.filter { tile in
                 if case .join = tile.kind { return true }
-                return Fuzzy.bestScore(query: query, texts: [tile.title, tile.subtitle]) != nil
+                return Fuzzy.bestScore(query: query, texts: tile.searchTexts) != nil
             }
         }
         return pinned + actions
@@ -789,10 +876,14 @@ final class AppModel: ObservableObject {
                 symbol: "person.badge.key", accent: .warn))
         }
         if !nw.mac.isEmpty {
-            tiles.append(infoTile("eth-\(id)", "Ethernet: \(nw.mac)", "Virtual interface MAC"))
+            tiles.append(Tile(
+                id: "eth-\(id)", kind: .copyEthernetAddress(id: id), title: "Ethernet: \(nw.mac)",
+                subtitle: "Copy virtual interface MAC", symbol: "info.square"))
         }
         if !nw.portDeviceName.isEmpty {
-            tiles.append(infoTile("dev-\(id)", "Device: \(nw.portDeviceName)", "OS interface name"))
+            tiles.append(Tile(
+                id: "dev-\(id)", kind: .copyDeviceName(id: id), title: "Device: \(nw.portDeviceName)",
+                subtitle: "Copy OS interface name", symbol: "info.square"))
         }
         if !nw.type.isEmpty {
             tiles.append(infoTile("type-\(id)", "Type: \(nw.type)", "Network type"))
@@ -904,6 +995,14 @@ final class AppModel: ObservableObject {
         return tiles
     }
 
+    private func startupTiles() -> [Tile] {
+        let on = isLoginItemEnabled
+        return filterByQuery([Tile(
+            id: "start-at-login", kind: .startAtLogin, title: "Start at Login",
+            subtitle: (on ? "On" : "Off") + "  ·  menu bar only",
+            symbol: "power.circle", isToggle: true, toggleOn: on, accent: .accent)])
+    }
+
     private func settingsTiles() -> [Tile] {
         let tiles = NotificationEvent.allCases.map { event -> Tile in
             let pending = pendingNotifications.contains(event)
@@ -919,7 +1018,7 @@ final class AppModel: ObservableObject {
     private func filterByQuery(_ tiles: [Tile]) -> [Tile] {
         guard !query.isEmpty else { return tiles }
         return tiles.filter {
-            Fuzzy.bestScore(query: query, texts: [$0.title, $0.subtitle]) != nil
+            Fuzzy.bestScore(query: query, texts: $0.searchTexts) != nil
         }
     }
 
@@ -944,6 +1043,8 @@ final class AppModel: ObservableObject {
             openSettings()
         case .setting(let event):
             toggleNotification(event)
+        case .startAtLogin:
+            toggleLoginItem()
         case .quit:
             NSApp.terminate(nil)
         case .network(let id):
@@ -969,7 +1070,7 @@ final class AppModel: ObservableObject {
             push(.addresses(id: id))
         case .routes(let id):
             push(.routes(id: id))
-        case .blockedNotifications:
+        case .blockedNotifications, .blockedLoginItem:
             break
         case .disconnect, .forget:
             confirmationFocus = .confirm
@@ -980,8 +1081,9 @@ final class AppModel: ObservableObject {
                 backend.reconnect(saved)
             }
             pop()
-        case .copyNodeAddress, .copyNetworkID, .copyAddressItem, .copyRouteItem,
-             .info, .joining, .waiting, .noNetworks:
+        case .copyNodeAddress, .copyNetworkID, .copyEthernetAddress, .copyDeviceName,
+             .copyAddressItem, .copyRouteItem,
+             .info, .joining, .waiting:
             break
         }
     }
@@ -1002,6 +1104,16 @@ final class AppModel: ObservableObject {
             unzoom()
         case .copyNetworkID(let id):
             copyWithToast(id, "Network ID copied")
+            unzoom()
+        case .copyEthernetAddress(let id):
+            if let mac = network(id)?.mac, !mac.isEmpty {
+                copyWithToast(mac, "Ethernet address copied")
+            }
+            unzoom()
+        case .copyDeviceName(let id):
+            if let device = network(id)?.portDeviceName, !device.isEmpty {
+                copyWithToast(device, "Device name copied")
+            }
             unzoom()
         case .copyAddressItem(let address):
             copyWithToast(NetworkFormatting.strippedAddress(address), "Address copied")
@@ -1099,6 +1211,7 @@ final class AppModel: ObservableObject {
         }
 
         snapshot = newSnapshot
+        refreshLoginItemState()
         let tiles = visibleTiles
         let count = tiles.count
         if selectedIndex >= count { selectedIndex = max(0, count - 1) }

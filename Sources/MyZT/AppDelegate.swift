@@ -41,12 +41,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         let clipboard: ClipboardWriting = hermetic || CommandLine.arguments.contains("--selftest")
             ? RecordingClipboard() : SystemClipboard()
         if hermetic {
-            // Never touch the real Notification Center or the user's saved preferences.
+            // Never touch the real Notification Center, login-item database or saved preferences.
             model = AppModel(backend: backend, notifier: RecordingNotifier(),
-                             preferences: InMemoryPreferences(), clipboard: clipboard)
+                             preferences: InMemoryPreferences(), clipboard: clipboard,
+                             loginItem: FakeLoginItemManager())
         } else {
             model = AppModel(backend: backend, notifier: LiveNotifier(),
-                             preferences: UserDefaultsPreferences(), clipboard: clipboard)
+                             preferences: UserDefaultsPreferences(), clipboard: clipboard,
+                             loginItem: LiveLoginItemManager())
         }
         panelController = PanelController(model: model)
         // Automated runs must not take the user's keyboard focus.
@@ -81,6 +83,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 await SelfTest(model: self.model, panel: self.panelController, mode: mode,
                                 background: background).run()
             }
+        } else if CommandLine.arguments.contains("--login") {
+            // Login-item launch: menu-bar item and polling only, no panel. The next manual
+            // summon (menu-bar click, reopen, second instance) shows it normally.
+            NSLog("myZT: login-item launch, staying in the menu bar")
         } else {
             DispatchQueue.main.asyncAfter(deadline: .now() + 0.15) { [weak self] in
                 self?.panelController.show()

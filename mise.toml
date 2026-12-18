@@ -8,10 +8,11 @@ depends = ["build"]
 run = '''
 set -euo pipefail
 rm -rf myZT.app
-mkdir -p myZT.app/Contents/MacOS myZT.app/Contents/Resources
+mkdir -p myZT.app/Contents/MacOS myZT.app/Contents/Resources myZT.app/Contents/Library/LaunchAgents
 cp .build/release/myZT myZT.app/Contents/MacOS/myZT
 cp Resources/Info.plist myZT.app/Contents/Info.plist
 cp Resources/AppIcon.icns myZT.app/Contents/Resources/AppIcon.icns
+cp Resources/xyz.kondor.myzt.login-item.plist myZT.app/Contents/Library/LaunchAgents/
 /usr/libexec/PlistBuddy -c "Set :CFBundleVersion $(git rev-parse --short HEAD 2>/dev/null || echo dev)" myZT.app/Contents/Info.plist
 codesign --force --deep -s - myZT.app
 '''

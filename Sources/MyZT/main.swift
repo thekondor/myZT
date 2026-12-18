@@ -13,8 +13,12 @@ let isolated = CommandLine.arguments.contains("--fake-service")
     || CommandLine.arguments.contains("--screenshots")
 
 if !isolated && !SingleInstance.acquire() {
-    DistributedNotificationCenter.default().postNotificationName(
-        SingleInstance.showNotification, object: nil)
+    // A login-item launch must stay silent even when the app is already running:
+    // no show-notification, so the running instance keeps its panel hidden.
+    if !CommandLine.arguments.contains("--login") {
+        DistributedNotificationCenter.default().postNotificationName(
+            SingleInstance.showNotification, object: nil)
+    }
     exit(0)
 }
 

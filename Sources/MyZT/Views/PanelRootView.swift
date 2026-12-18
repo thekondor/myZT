@@ -44,10 +44,45 @@ private struct TileFramesKey: PreferenceKey {
     }
 }
 
+/// Ideal width per text line ("<line>.ideal") plus the text column's available width ("avail");
+/// a line is cut when its ideal exceeds the available width.
+private struct TextWidthKey: PreferenceKey {
+    static var defaultValue: [String: CGFloat] = [:]
+    static func reduce(value: inout [String: CGFloat], nextValue: () -> [String: CGFloat]) {
+        value.merge(nextValue()) { _, new in new }
+    }
+}
+
+/// Whether each grid tile has any truncated line. Reported only by non-zoomed tiles so a
+/// zoomed instance (which shows full text) never clobbers the grid's entry for the same id.
+private struct TileTruncationKey: PreferenceKey {
+    static var defaultValue: [String: Bool] = [:]
+    static func reduce(value: inout [String: Bool], nextValue: () -> [String: Bool]) {
+        value.merge(nextValue()) { _, new in new }
+    }
+}
+
+/// Ideal height of the detail-bar subtitle, so the bar hugs short text and scrolls past a cap.
+private struct DetailSubtitleHeightKey: PreferenceKey {
+    static var defaultValue: CGFloat = 0
+    static func reduce(value: inout CGFloat, nextValue: () -> CGFloat) {
+        value = max(value, nextValue())
+    }
+}
+
 struct PanelRootView: View {
+    /// Test seams read by the hermetic self-test. The offscreen NSView subtree exposes neither
+    /// SwiftUI accessibility identifiers nor `.help` tooltips, so the truncation map and the
+    /// detail-bar tile id are published here for runtime assertions.
+    @MainActor static var debugTruncation: [String: Bool] = [:]
+    @MainActor static var debugDetailBarID: String?
+    @MainActor static var debugTileFrames: [String: CGRect] = [:]
+
     @ObservedObject var model: AppModel
     @FocusState private var inputFocused: Bool
     @State private var tileFrames: [String: CGRect] = [:]
+    @State private var tileTruncation: [String: Bool] = [:]
+    @State private var detailSubtitleHeight: CGFloat = 0
 
     var body: some View {
         VStack(spacing: 0) {
@@ -55,6 +90,7 @@ struct PanelRootView: View {
             inputField
             Divider().overlay(Palette.border)
             content
+            detailBar
             Divider().overlay(Palette.border)
             footer
         }
@@ -67,7 +103,12 @@ struct PanelRootView: View {
             RoundedRectangle(cornerRadius: 16, style: .continuous)
                 .strokeBorder(Palette.border, lineWidth: 1))
         .coordinateSpace(name: "panel")
-        .onPreferenceChange(TileFramesKey.self) { tileFrames = $0 }
+        .onPreferenceChange(TileFramesKey.self) { tileFrames = $0
+            Self.debugTileFrames = $0
+        }
+        .onPreferenceChange(TileTruncationKey.self) { tileTruncation = $0
+            Self.debugTruncation = $0
+        }
         .overlay { zoomOverlay }
         .overlay { connectingOverlayView }
         .overlay { confirmationOverlayView }
@@ -79,6 +120,9 @@ struct PanelRootView: View {
         .animation(.easeOut(duration: 0.18), value: model.joinDialog != nil)
         .animation(.easeOut(duration: 0.12), value: model.confirmationFocus)
         .animation(.easeOut(duration: 0.2), value: model.toast)
+        .animation(.easeOut(duration: 0.15), value: detailBarTile?.id)
+        .onChange(of: detailBarTile?.id) { Self.debugDetailBarID = $0 }
+        .onAppear { Self.debugDetailBarID = detailBarTile?.id }
         .onChange(of: model.inputFocused) { focused in
             inputFocused = focused
         }
@@ -312,6 +356,52 @@ struct PanelRootView: View {
         model.visibleTiles.first { $0.id == model.zoomedTileID }?.kind.isCopy ?? false
     }
 
+    /// The selected tile when its text is truncated and no modal presentation is up.
+    /// Zoom, confirmation, join dialog and the connecting/service-wait overlay already present
+    /// full text, so the bar stays hidden behind them.
+    private var detailBarTile: Tile? {
+        guard model.zoomedTileID == nil,
+              model.pendingConfirmation == nil,
+              model.joinDialog == nil,
+              !model.connectingOverlay,
+              let tile = model.selectedTile,
+              tileTruncation[tile.id] == true
+        else { return nil }
+        return tile
+    }
+
+    @ViewBuilder private var detailBar: some View {
+        if let tile = detailBarTile {
+            VStack(alignment: .leading, spacing: 3) {
+                Text(TileText.attributed(tile.title, size: 12.5, weight: .semibold,
+                                         monospacedAfterFirstWord: tile.monoTitleSuffix))
+                    .foregroundColor(Palette.text)
+                    .fixedSize(horizontal: false, vertical: true)
+                if !tile.subtitle.isEmpty {
+                    ScrollView {
+                        Text(TileText.attributed(tile.subtitle, size: 11, weight: .regular))
+                            .foregroundColor(Palette.textDim)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                            .fixedSize(horizontal: false, vertical: true)
+                            .textSelection(.enabled)
+                            .background(GeometryReader { geo in
+                                Color.clear.preference(key: DetailSubtitleHeightKey.self,
+                                                       value: geo.size.height)
+                            })
+                    }
+                    .frame(height: min(max(detailSubtitleHeight, 1), 84))
+                    .onPreferenceChange(DetailSubtitleHeightKey.self) { detailSubtitleHeight = $0 }
+                }
+            }
+            .padding(.horizontal, 16)
+            .padding(.vertical, 8)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .background(Palette.surface)
+            .accessibilityIdentifier("myzt.detailBar")
+            .transition(.move(edge: .bottom).combined(with: .opacity))
+        }
+    }
+
     private var footer: some View {
         HStack(spacing: 14) {
             if model.joinDialog != nil {
@@ -453,8 +543,68 @@ struct TileView: View {
     var zoomed: Bool = false
     var confirmation: ConfirmationButtons?
     @State private var hovering = false
+    @State private var titleTruncated = false
+    @State private var subtitleTruncated = false
 
     private var isStatus: Bool { tile.role == .status }
+
+    private var anyTruncated: Bool { titleTruncated || subtitleTruncated }
+
+    private var connectingHelp: String {
+        if case .waiting = tile.kind { return "Waiting — the ZeroTier service is not responding yet" }
+        return "Connecting — network is not ready yet"
+    }
+
+    /// Renders a single-line text and emits its ideal (untruncated) width via a hidden fixed-size
+    /// probe of the same attributed string. The available width is measured once on the text column
+    /// (see `body`); a line is cut when its ideal width exceeds that stable available width.
+    private func measuredLine(_ attributed: AttributedString, line: String, color: Color) -> some View {
+        Text(attributed)
+            .foregroundColor(color)
+            .lineLimit(1)
+            .background(
+                Text(attributed)
+                    .fixedSize()
+                    .hidden()
+                    .background(GeometryReader { geo in
+                        Color.clear.preference(key: TextWidthKey.self,
+                                               value: ["\(line).ideal": geo.size.width])
+                    })
+            )
+    }
+
+    @ViewBuilder private var titleView: some View {
+        if zoomed {
+            Text(TileText.attributed(tile.title, size: 17, weight: .semibold,
+                                     monospacedAfterFirstWord: tile.monoTitleSuffix))
+                .foregroundColor(Palette.text)
+        } else {
+            measuredLine(TileText.attributed(tile.title, size: 12.5, weight: .medium,
+                                             monospacedAfterFirstWord: tile.monoTitleSuffix),
+                         line: "title",
+                         color: isStatus || tile.disabled ? Palette.textDim : Palette.text)
+        }
+    }
+
+    @ViewBuilder private var subtitleView: some View {
+        if !tile.subtitle.isEmpty {
+            if zoomed && tile.subtitle.contains("\n") {
+                VStack(alignment: .leading, spacing: 8) {
+                    ForEach(Array(tile.subtitle.split(separator: "\n").enumerated()), id: \.offset) { _, line in
+                        subtitleLine(String(line))
+                    }
+                }
+                .padding(.top, 4)
+            } else if zoomed {
+                Text(TileText.attributed(tile.subtitle, size: 13, weight: .regular))
+                    .foregroundColor(Palette.textDim)
+            } else {
+                measuredLine(TileText.attributed(tile.subtitle, size: 10.5, weight: .regular),
+                             line: "subtitle",
+                             color: Palette.textDim.opacity(isStatus ? 0.75 : 1))
+            }
+        }
+    }
 
     @ViewBuilder private func subtitleLine(_ line: String) -> some View {
         if let link = tile.link, line == link.absoluteString {
@@ -468,57 +618,27 @@ struct TileView: View {
                 if inside { NSCursor.pointingHand.push() } else { NSCursor.pop() }
             }
         } else {
-            Text(line)
-                .font(.system(size: 13))
+            Text(TileText.attributed(line, size: 13, weight: .regular))
                 .foregroundColor(Palette.textDim)
         }
     }
 
-    private var connectingHelp: String {
-        if case .waiting = tile.kind { return "Waiting — the ZeroTier service is not responding yet" }
-        return "Connecting — network is not ready yet"
-    }
-
     var body: some View {
         HStack(spacing: zoomed ? 14 : 10) {
-            Image(systemName: tile.symbol)
-                .font(.system(size: zoomed ? 20 : 15, weight: .medium))
-                .foregroundColor(zoomed ? Palette.color(tile.accent == .neutral ? .accent : tile.accent)
-                                 : (isStatus ? Palette.textDim.opacity(0.7) : Palette.color(tile.accent)))
-                .frame(width: zoomed ? 28 : 22)
+            tileIcon
             VStack(alignment: .leading, spacing: zoomed ? 4 : 2) {
-                Text(tile.title)
-                    .font(.system(size: zoomed ? 17 : 12.5, weight: zoomed ? .semibold : .medium))
-                    .foregroundColor(zoomed ? Palette.text
-                                     : (isStatus || tile.disabled ? Palette.textDim : Palette.text))
-                    .lineLimit(zoomed ? nil : 1)
-                if !tile.subtitle.isEmpty {
-                    if zoomed && tile.subtitle.contains("\n") {
-                        VStack(alignment: .leading, spacing: 8) {
-                            ForEach(Array(tile.subtitle.split(separator: "\n").enumerated()), id: \.offset) { _, line in
-                                subtitleLine(String(line))
-                            }
-                        }
-                        .padding(.top, 4)
-                    } else {
-                        Text(tile.subtitle)
-                            .font(.system(size: zoomed ? 13 : 10.5))
-                            .foregroundColor(Palette.textDim.opacity(isStatus && !zoomed ? 0.75 : 1))
-                            .lineLimit(zoomed ? nil : 1)
-                    }
-                }
+                titleView
+                subtitleView
                 if zoomed, let confirmation {
                     confirmationButtons(confirmation)
                 } else if zoomed {
-                    Text(tile.connecting ? "Click or press esc to dismiss"
-                         : (tile.kind.isCopy ? "Click again or press ↵ to copy"
-                            : (tile.link != nil ? "Click the link to open it" : "Read-only value")))
-                        .font(.system(size: 10, weight: .medium))
-                        .foregroundColor(tile.connecting ? Palette.warn.opacity(0.9)
-                                         : (tile.kind.isCopy ? Palette.accent.opacity(0.9)
-                                            : Palette.textDim.opacity(0.7)))
+                    zoomHint
                 }
             }
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .background(GeometryReader { geo in
+                Color.clear.preference(key: TextWidthKey.self, value: ["avail": geo.size.width])
+            })
             Spacer(minLength: 4)
             if tile.isToggle {
                 toggleIndicator
@@ -534,47 +654,78 @@ struct TileView: View {
         .padding(.horizontal, zoomed ? 18 : 12)
         .padding(.vertical, zoomed ? 14 : 10)
         .frame(maxWidth: .infinity, alignment: .leading)
-        .background {
-            if tile.connecting {
-                TimelineView(.animation(minimumInterval: 1.0 / 30.0)) { context in
-                    let phase = (sin(context.date.timeIntervalSinceReferenceDate * .pi / 1.5) + 1) / 2
-                    RoundedRectangle(cornerRadius: zoomed ? 14 : 10, style: .continuous)
-                        .fill(zoomed ? Palette.zoomSurface : Palette.surface)
-                        .overlay(
-                            RoundedRectangle(cornerRadius: zoomed ? 14 : 10, style: .continuous)
-                                .fill(LinearGradient(
-                                    colors: [Palette.connectingColor(phase).opacity(0.22),
-                                             Palette.connectingColor(1 - phase).opacity(0.06)],
-                                    startPoint: .topLeading, endPoint: .bottomTrailing)))
-                        .overlay(
-                            RoundedRectangle(cornerRadius: zoomed ? 14 : 10, style: .continuous)
-                                .strokeBorder(Palette.connectingColor(phase).opacity(selected ? 0.95 : 0.5),
-                                              lineWidth: zoomed ? 1.25 : (selected ? 1.5 : 1)))
-                }
-            } else {
-                RoundedRectangle(cornerRadius: zoomed ? 14 : 10, style: .continuous)
-                    .fill(zoomed ? Palette.zoomSurface
-                          : (isStatus ? (hovering ? Color.white.opacity(0.04) : Color.white.opacity(0.015))
-                             : (selected || hovering ? Palette.surfaceHover : Palette.surface)))
-            }
-        }
-        .overlay(
-            RoundedRectangle(cornerRadius: zoomed ? 14 : 10, style: .continuous)
-                .strokeBorder(
-                    tile.connecting ? Color.clear
-                    : (zoomed ? (confirmation != nil ? Palette.danger.opacity(0.65)
-                                 : (tile.kind.isCopy ? Palette.accent.opacity(0.65) : Palette.border))
-                       : (isStatus ? (selected ? Palette.accent.opacity(0.6) : Palette.border.opacity(0.45))
-                          : (selected ? Palette.accent.opacity(0.85) : Palette.border))),
-                    lineWidth: zoomed ? 1.25 : (isStatus ? (selected ? 1 : 0.5) : (selected ? 1.5 : 1))))
+        .background { tileBackground }
+        .overlay(tileBorder)
         .shadow(color: zoomed ? .black.opacity(0.55) : .clear, radius: zoomed ? 24 : 0, y: zoomed ? 6 : 0)
         .shadow(color: !isStatus && selected && !zoomed ? Palette.accent.opacity(0.25) : .clear,
                 radius: !isStatus && selected && !zoomed ? 6 : 0)
         .opacity(tile.disabled && !isStatus && !tile.connecting ? 0.75 : 1)
         .help(tile.connecting ? connectingHelp : "")
+        .preference(key: TileTruncationKey.self, value: zoomed ? [:] : [tile.id: anyTruncated])
+        .onPreferenceChange(TextWidthKey.self) { widths in
+            let avail = widths["avail"] ?? 0
+            titleTruncated = avail > 1 && (widths["title.ideal"] ?? 0) > avail + 0.5
+            subtitleTruncated = avail > 1 && (widths["subtitle.ideal"] ?? 0) > avail + 0.5
+        }
         .onHover { hovering = $0 }
         .animation(.easeOut(duration: 0.12), value: selected)
         .animation(.easeOut(duration: 0.12), value: hovering)
+    }
+
+    private var tileIcon: some View {
+        Image(systemName: tile.symbol)
+            .font(.system(size: zoomed ? 20 : 15, weight: .medium))
+            .foregroundColor(zoomed ? Palette.color(tile.accent == .neutral ? .accent : tile.accent)
+                             : (isStatus ? Palette.textDim.opacity(0.7) : Palette.color(tile.accent)))
+            .frame(width: zoomed ? 28 : 22)
+    }
+
+    private var zoomHint: some View {
+        Text(tile.connecting ? "Click or press esc to dismiss"
+             : (tile.kind.isCopy ? "Click again or press ↵ to copy"
+                : (tile.link != nil ? "Click the link to open it" : "Read-only value")))
+            .font(.system(size: 10, weight: .medium))
+            .foregroundColor(tile.connecting ? Palette.warn.opacity(0.9)
+                             : (tile.kind.isCopy ? Palette.accent.opacity(0.9)
+                                : Palette.textDim.opacity(0.7)))
+    }
+
+    @ViewBuilder private var tileBackground: some View {
+        if tile.connecting {
+            TimelineView(.animation(minimumInterval: 1.0 / 30.0)) { context in
+                let phase = (sin(context.date.timeIntervalSinceReferenceDate * .pi / 1.5) + 1) / 2
+                RoundedRectangle(cornerRadius: zoomed ? 14 : 10, style: .continuous)
+                    .fill(zoomed ? Palette.zoomSurface : Palette.surface)
+                    .overlay(
+                        RoundedRectangle(cornerRadius: zoomed ? 14 : 10, style: .continuous)
+                            .fill(LinearGradient(
+                                colors: [Palette.connectingColor(phase).opacity(0.22),
+                                         Palette.connectingColor(1 - phase).opacity(0.06)],
+                                startPoint: .topLeading, endPoint: .bottomTrailing)))
+                    .overlay(
+                        RoundedRectangle(cornerRadius: zoomed ? 14 : 10, style: .continuous)
+                            .strokeBorder(Palette.connectingColor(phase).opacity(selected ? 0.95 : 0.5),
+                                          lineWidth: zoomed ? 1.25 : (selected ? 1.5 : 1)))
+            }
+        } else {
+            RoundedRectangle(cornerRadius: zoomed ? 14 : 10, style: .continuous)
+                .fill(zoomed ? Palette.zoomSurface
+                      : (isStatus ? (hovering ? Color.white.opacity(0.04) : Color.white.opacity(0.015))
+                         : (selected || hovering ? Palette.surfaceHover : Palette.surface)))
+        }
+    }
+
+    private var tileBorder: some View {
+        RoundedRectangle(cornerRadius: zoomed ? 14 : 10, style: .continuous)
+            .strokeBorder(
+                tile.connecting ? Color.clear
+                : (zoomed ? (confirmation != nil ? Palette.danger.opacity(0.65)
+                             : (tile.kind.isCopy ? Palette.accent.opacity(0.65) : Palette.border))
+                   : (isStatus ? (selected ? Palette.accent.opacity(0.6) : Palette.border.opacity(0.45))
+                      : (selected ? Palette.accent.opacity(0.85) : Palette.border))),
+                style: StrokeStyle(
+                    lineWidth: zoomed ? 1.25 : (isStatus ? (selected ? 1 : 0.5) : (selected ? 1.5 : 1)),
+                    dash: tile.kind.isSavedNetwork ? [4, 3] : []))
     }
 
     private func confirmationButtons(_ confirmation: ConfirmationButtons) -> some View {

@@ -192,6 +192,23 @@ final class AppModelTests: XCTestCase {
                        "My Address copy tile lives in the root status section")
     }
 
+    func testDisconnectedTileCarriesNetworkLabel() {
+        seed(onlineSnapshot(
+            networks: [network()],
+            saved: [SavedNetwork(id: "17d7a0472eabcdef", name: "corp-net", settings: "{}")]))
+        let tile = model.visibleTiles.first { $0.id == "saved-17d7a0472eabcdef" }
+        XCTAssertEqual(tile?.title, "Network corp-net")
+        XCTAssertEqual(tile?.subtitle, "17d7a0472eabcdef  ·  Disconnected")
+        XCTAssertEqual(tile?.symbol, "arrow.uturn.forward.circle")
+        XCTAssertEqual(tile?.monoTitleSuffix, true)
+    }
+
+    func testDisconnectedTileWithoutNameUsesID() {
+        seed(onlineSnapshot(saved: [SavedNetwork(id: "17d7a0472eabcdef", name: "", settings: "{}")]))
+        let tile = model.visibleTiles.first { $0.id == "saved-17d7a0472eabcdef" }
+        XCTAssertEqual(tile?.title, "Network 17d7a0472eabcdef")
+    }
+
     func testQueryNeverRemovesPinnedNetworks() {
         seed(onlineSnapshot(networks: [network(), network(id: "17d7a0472eabcdef")]))
         model.query = "zzzznothing"
@@ -395,7 +412,7 @@ final class AppModelTests: XCTestCase {
             XCTAssertTrue(tile.disabled, "\(tile.id) must be disabled while connecting")
             XCTAssertTrue(tile.connecting, "\(tile.id) must pulse while connecting")
         }
-        XCTAssertTrue(tiles.contains { $0.id == "eth-8286ac0e4c123456" && !$0.disabled },
+        XCTAssertTrue(tiles.contains { $0.id == "status-8286ac0e4c123456" && !$0.disabled },
                       "read-only info tiles stay readable")
         let dns = tiles.first { $0.id == "toggle-8286ac0e4c123456.allowDNS" }!
         model.execute(dns)
@@ -411,7 +428,9 @@ final class AppModelTests: XCTestCase {
             if model.selectedIndex == before { break }
         }
         XCTAssertFalse(visited.contains("copy-id-8286ac0e4c123456"))
-        XCTAssertTrue(visited.contains("eth-8286ac0e4c123456"))
+        XCTAssertTrue(visited.contains("status-8286ac0e4c123456"))
+        XCTAssertFalse(visited.contains("eth-8286ac0e4c123456"), "copy tiles lock while connecting")
+        XCTAssertFalse(visited.contains("dev-8286ac0e4c123456"), "copy tiles lock while connecting")
 
         seed(onlineSnapshot(networks: [network()]))
         XCTAssertTrue(model.visibleTiles.allSatisfy { !$0.disabled && !$0.connecting },
@@ -540,9 +559,11 @@ final class AppModelTests: XCTestCase {
 
     // MARK: Empty / offline (5.4)
 
-    func testEmptyState() {
+    func testEmptyStateHasNoNetworksSection() {
         seed(onlineSnapshot())
-        XCTAssertTrue(model.pinnedTiles.contains { $0.id == "no-networks" })
+        XCTAssertTrue(model.pinnedTiles.isEmpty)
+        XCTAssertFalse(model.visibleSections.contains { $0.id == "networks" })
+        XCTAssertEqual(model.visibleSections.map(\.label).first, "ACTIONS")
     }
 
     func testOfflineStateKeepsQuitReachable() {
@@ -964,8 +985,9 @@ final class AppModelTests: XCTestCase {
     func testTileRoleClassification() {
         seed(onlineSnapshot(networks: [network()]))
         let statusKinds: [TileKind] = [
-            .info, .waiting, .noNetworks, .joining(id: "x"),
+            .info, .waiting, .joining(id: "x"),
             .copyNodeAddress, .copyNetworkID(id: "x"),
+            .copyEthernetAddress(id: "x"), .copyDeviceName(id: "x"),
             .copyAddressItem(address: "a"), .copyRouteItem(label: "r"),
         ]
         for kind in statusKinds {
@@ -1064,14 +1086,69 @@ final class AppModelTests: XCTestCase {
             saved: [SavedNetwork(id: "17d7a0472eabcdef", name: "corp-net", settings: "{}")]))
         let sections = model.visibleSections
         XCTAssertEqual(sections.map(\.label), ["NETWORKS", "ACTIONS", "STATUS"])
-        XCTAssertEqual(sections[0].tiles.map(\.id), ["net-8286ac0e4c123456"])
+        XCTAssertEqual(sections[0].tiles.map(\.id), ["net-8286ac0e4c123456", "saved-17d7a0472eabcdef"],
+                       "disconnected networks follow joined ones in the networks section")
         XCTAssertEqual(sections[1].tiles.map(\.id), [
-            "join-prompt", "saved-17d7a0472eabcdef", "settings", "about", "quit",
+            "join-prompt", "settings", "about", "quit",
         ])
         XCTAssertEqual(sections[2].tiles.map(\.id), ["my-address"])
         XCTAssertEqual(model.visibleTiles.map(\.id),
-                       ["net-8286ac0e4c123456", "join-prompt",
-                        "saved-17d7a0472eabcdef", "settings", "about", "quit", "my-address"])
+                       ["net-8286ac0e4c123456", "saved-17d7a0472eabcdef", "join-prompt",
+                        "settings", "about", "quit", "my-address"])
+    }
+
+    func testConnectQuerySelectsDisconnectedTile() {
+        seed(onlineSnapshot(
+            networks: [network()],
+            saved: [SavedNetwork(id: "17d7a0472eabcdef", name: "corp-net", settings: "{}")]))
+        model.query = "connect"
+        XCTAssertEqual(model.visibleTiles[model.selectedIndex].id, "saved-17d7a0472eabcdef")
+        XCTAssertFalse(model.visibleTiles.contains { $0.id == "settings" })
+        XCTAssertFalse(model.visibleTiles.contains { $0.id == "about" })
+        XCTAssertTrue(model.visibleTiles.contains { $0.id == "net-8286ac0e4c123456" },
+                      "pinned joined networks survive any query")
+    }
+
+    func testNetworkQuerySelectsDisconnectedTile() {
+        seed(onlineSnapshot(
+            networks: [network()],
+            saved: [SavedNetwork(id: "17d7a0472eabcdef", name: "corp-net", settings: "{}")]))
+        model.query = "network"
+        XCTAssertEqual(model.visibleTiles[model.selectedIndex].id, "saved-17d7a0472eabcdef",
+                       "the Network-prefixed tile outranks Join New Network")
+        XCTAssertTrue(model.visibleTiles.contains { $0.id == "join-prompt" },
+                      "other matching tiles stay visible")
+    }
+
+    func testNonMatchingQueryHidesDisconnectedButKeepsJoined() {
+        seed(onlineSnapshot(
+            networks: [network()],
+            saved: [SavedNetwork(id: "17d7a0472eabcdef", name: "corp-net", settings: "{}")]))
+        model.query = "zzzznothing"
+        XCTAssertFalse(model.visibleTiles.contains { $0.id == "saved-17d7a0472eabcdef" })
+        XCTAssertTrue(model.visibleTiles.contains { $0.id == "net-8286ac0e4c123456" })
+    }
+
+    func testDisconnectedTilesSortByMatchScore() {
+        seed(onlineSnapshot(saved: [
+            SavedNetwork(id: "17d7a0472eabcdef", name: "xlab", settings: "{}"),
+            SavedNetwork(id: "ffffffffffffffff", name: "lab", settings: "{}"),
+        ]))
+        model.query = "lab"
+        let section = model.visibleSections.first { $0.id == "networks" }
+        XCTAssertEqual(section?.tiles.filter { $0.kind.isSavedNetwork }.map(\.id),
+                       ["saved-ffffffffffffffff", "saved-17d7a0472eabcdef"],
+                       "better match first, not id order")
+    }
+
+    func testDisconnectedTilesIDOrderWithoutQuery() {
+        seed(onlineSnapshot(saved: [
+            SavedNetwork(id: "ffffffffffffffff", name: "zeta", settings: "{}"),
+            SavedNetwork(id: "17d7a0472eabcdef", name: "alpha", settings: "{}"),
+        ]))
+        let section = model.visibleSections.first { $0.id == "networks" }
+        XCTAssertEqual(section?.tiles.filter { $0.kind.isSavedNetwork }.map(\.id),
+                       ["saved-17d7a0472eabcdef", "saved-ffffffffffffffff"])
     }
 
     func testQueryDropsEmptySections() {
@@ -1143,6 +1220,23 @@ final class AppModelTests: XCTestCase {
         XCTAssertEqual(notifier.posts.count, 0, "copies never post system notifications")
     }
 
+    func testEthernetAndDeviceTilesCopy() {
+        seed(onlineSnapshot(networks: [network()]))
+        model.push(.network(id: "8286ac0e4c123456"))
+        let eth = model.visibleTiles.first { $0.id == "eth-8286ac0e4c123456" }!
+        model.execute(eth)
+        XCTAssertEqual(model.zoomedTileID, eth.id)
+        model.execute(eth)
+        XCTAssertEqual((model.clipboard as? RecordingClipboard)?.last, "aa:bb:cc:dd:ee:ff")
+        XCTAssertEqual(model.toast, "Ethernet address copied")
+        XCTAssertNil(model.zoomedTileID)
+        let dev = model.visibleTiles.first { $0.id == "dev-8286ac0e4c123456" }!
+        model.execute(dev)
+        model.execute(dev)
+        XCTAssertEqual((model.clipboard as? RecordingClipboard)?.last, "zt0")
+        XCTAssertEqual(model.toast, "Device name copied")
+    }
+
     // MARK: Zoom interaction
 
     func testFirstActivationZoomsWithoutCopy() {
@@ -1161,7 +1255,7 @@ final class AppModelTests: XCTestCase {
         seed(onlineSnapshot(networks: [network()]))
         model.push(.network(id: "8286ac0e4c123456"))
         model.clipboard.copy("sentinel")
-        let info = model.visibleTiles.first { $0.id == "eth-8286ac0e4c123456" }!
+        let info = model.visibleTiles.first { $0.id == "status-8286ac0e4c123456" }!
         model.execute(info)
         XCTAssertEqual(model.zoomedTileID, info.id)
         model.execute(info)
@@ -1293,5 +1387,36 @@ final class AppModelTests: XCTestCase {
         seed(checkedOffline())
         model.resetToRoot()
         XCTAssertTrue(model.connectingOverlay)
+    }
+
+    // MARK: Selected tile
+
+    func testSelectedTileInRange() {
+        seed(onlineSnapshot(networks: [network()]))
+        model.selectedIndex = 0
+        XCTAssertEqual(model.selectedTile, model.visibleTiles.first)
+        if let index = model.visibleTiles.firstIndex(where: { $0.id == "net-8286ac0e4c123456" }) {
+            model.selectedIndex = index
+            XCTAssertEqual(model.selectedTile?.id, "net-8286ac0e4c123456")
+        } else {
+            XCTFail("expected the joined network tile")
+        }
+    }
+
+    func testSelectedTileNilWhenTilesEmpty() {
+        seed(onlineSnapshot(networks: [network()]))
+        model.push(.addresses(id: "deadbeefdeadbeef")) // not joined: no address tiles
+        XCTAssertTrue(model.visibleTiles.isEmpty)
+        model.selectedIndex = 0
+        XCTAssertNil(model.selectedTile)
+    }
+
+    func testSelectedTileNilWhenIndexOutOfRange() {
+        seed(onlineSnapshot(networks: [network()]))
+        XCTAssertFalse(model.visibleTiles.isEmpty)
+        model.selectedIndex = model.visibleTiles.count + 5
+        XCTAssertNil(model.selectedTile)
+        model.selectedIndex = -1
+        XCTAssertNil(model.selectedTile)
     }
 }

@@ -23,12 +23,14 @@ Independent client, **not an official ZeroTier product**.
 - List joined networks with live status (OK, connecting, SSO required)
 - Join a network by typing its 16-digit ID
 - Drill into a network and toggle **Managed Addresses**, **Global IPs**, **Default Route**, **DNS**
-- Copy network ID, node address, assigned addresses and routes
+- Copy network ID, node address, Ethernet address, device name, assigned addresses and routes
 - Disconnect with settings remembered, then reconnect or forget later
+- Disconnected networks stay listed with a Connect label
 - Open SSO login links, see node and service status
 - Fuzzy search over networks and actions, fully keyboard driven
 - Lives in the menu bar; the panel hides on focus loss
 - Optional system notifications for connected, disconnected and SSO-required (off by default)
+- Optional Start at Login, menu bar only (off by default)
 
 Requires macOS 13 or newer and [ZeroTier One](https://www.zerotier.com/download/) running.
 

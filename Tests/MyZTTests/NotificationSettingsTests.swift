@@ -68,13 +68,14 @@ final class NotificationSettingsTests: XCTestCase {
 
     // MARK: Settings screen
 
-    func testOpenSettingsFromRootShowsThreeToggledOffTiles() {
+    func testOpenSettingsFromRootShowsToggledOffTiles() {
         model.openSettings()
         XCTAssertEqual(model.currentScreen, .settings)
         XCTAssertEqual(model.breadcrumb, ["myZT", "Settings"])
-        XCTAssertEqual(model.visibleSections.map(\.label), ["NOTIFICATIONS"])
+        XCTAssertEqual(model.visibleSections.map(\.label), ["STARTUP", "NOTIFICATIONS"])
         XCTAssertEqual(model.visibleTiles.map(\.id),
-                       ["setting-connected", "setting-disconnected", "setting-authRequired"])
+                       ["start-at-login", "setting-connected", "setting-disconnected",
+                        "setting-authRequired"])
         for tile in model.visibleTiles {
             XCTAssertTrue(tile.isToggle)
             XCTAssertFalse(tile.toggleOn, "off by default: \(tile.id)")

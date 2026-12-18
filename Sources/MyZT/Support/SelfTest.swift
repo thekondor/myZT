@@ -164,6 +164,16 @@ final class SelfTest {
     func run() async {
         NSLog("SELFTEST begin mode=%@", fake == nil ? "live-smoke" : "hermetic")
 
+        // Login-item launch (`--login`): the app must come up without the panel; the menu-bar
+        // summon path then shows it normally. Checked before anything shows the panel.
+        if CommandLine.arguments.contains("--login") {
+            check("login-launch-no-panel", !panel.isVisible && !model.panelVisible)
+            panel.toggle() // the status-item click path
+            check("login-launch-menubar-summon", panel.isVisible && model.panelVisible)
+            panel.hide()
+            try? await Task.sleep(nanoseconds: 300_000_000)
+        }
+
         check("clipboard-is-in-memory", model.clipboard is RecordingClipboard)
         await wait("service-online") { self.model.snapshot.online }
         let snap = model.snapshot
@@ -297,6 +307,7 @@ final class SelfTest {
         if let fake { await runConnectingPhase(fake) }
         if let fake { await runAbandonConnectionPhase(fake) }
         if let fake { await runNotificationPhase(fake) }
+        if fake != nil { await runLoginItemPhase() }
 
         // Copy tiles and zoom grammar against a real network (read-only actions).
         if let real = snap.state.networks.first {
@@ -384,6 +395,8 @@ final class SelfTest {
 
         if let fake { await runLifecycle(fake) }
 
+        if let fake { await runTruncationPhase(fake) }
+
         // About shows the live service version.
         model.push(.about)
         check("about-single-status-section",
@@ -428,6 +441,134 @@ final class SelfTest {
         } else {
             NSApp.terminate(nil)
         }
+    }
+
+    /// Truncated-tile reveal: truncation detection/aggregation and the keyboard-selection detail
+    /// bar in the live panel. Fake service only (seeds a long-name network with a long DNS domain).
+    /// Truncation and the bar are asserted through `PanelRootView` debug seams (the offscreen NSView
+    /// subtree exposes neither SwiftUI accessibility identifiers nor `.help` tooltips).
+    private func runTruncationPhase(_ fake: FakeZeroTierService) async {
+        let longID = "fedcba9876543210"
+        let longName = "a-very-long-network-name-that-truncates"
+        let longDomain = "managed.dns.domain.that.is.long.enough.to.overflow.the.tile"
+        fake.seedConnected(id: longID, name: longName, overrides: ["dns": ["domain": longDomain]])
+        await wait("truncation-net-listed", timeout: 10) {
+            self.model.snapshot.state.networks.contains { $0.id == longID }
+        }
+        model.resetToRoot()
+        try? await Task.sleep(nanoseconds: 400_000_000)
+        guard let longIndex = model.visibleTiles.firstIndex(where: { $0.id == "net-\(longID)" }),
+              let fittingIndex = model.visibleTiles.firstIndex(where: { $0.id == "about" })
+        else {
+            check("truncation-tiles-present", false, "ids=\(model.visibleTiles.map(\.id))")
+            return
+        }
+
+        // Detection + aggregation: the long grid tile reports truncated, a fitting tile does not.
+        model.selectedIndex = longIndex
+        try? await Task.sleep(nanoseconds: 450_000_000)
+        check("truncation-detected-long-tile", PanelRootView.debugTruncation["net-\(longID)"] == true,
+              "map=\(PanelRootView.debugTruncation)")
+        check("truncation-fitting-tile-not-flagged",
+              PanelRootView.debugTruncation["about"] != true)
+
+        // Detail bar follows the keyboard selection and renders pixels.
+        check("detail-bar-on-truncated-selection", PanelRootView.debugDetailBarID == "net-\(longID)",
+              "bar=\(PanelRootView.debugDetailBarID ?? "nil")")
+        var withBar: NSBitmapImageRep?
+        if let hosting = panel.contentViewForTesting {
+            hosting.layoutSubtreeIfNeeded()
+            withBar = capture(hosting)
+        }
+        model.selectedIndex = fittingIndex
+        try? await Task.sleep(nanoseconds: 450_000_000)
+        check("detail-bar-hidden-on-fitting-selection", PanelRootView.debugDetailBarID == nil)
+        if let hosting = panel.contentViewForTesting, let before = withBar {
+            hosting.layoutSubtreeIfNeeded()
+            if let after = capture(hosting) {
+                let diff = differingPixels(before, after)
+                check("detail-bar-renders-pixels", diff > 200, "diff=\(diff)")
+            }
+            // Footer hints stay rendered below the bar (bottom band still has pixels).
+            check("footer-hints-render-with-bar", renderedPixelCount(hosting) > 10_000)
+        }
+
+        // Hover does not drive the bar: with selection on the fitting tile (bar hidden), hover the
+        // long tile and confirm the bar stays hidden. A tracking-area hover needs real focus, so the
+        // synthesized event is only sent in focus mode; background mode skips it (the selection-driven
+        // checks above already prove the bar follows selection, not the pointer).
+        if background {
+            skip("hover-does-not-drive-bar", "hover needs real focus (background mode)")
+        } else if let hosting = panel.contentViewForTesting, let window = hosting.window,
+                  let frame = PanelRootView.debugTileFrames["net-\(longID)"], frame.width > 0 {
+            let center = CGPoint(x: frame.midX, y: hosting.bounds.height - frame.midY)
+            let before = capture(hosting)
+            if let event = NSEvent.mouseEvent(
+                with: .mouseEntered, location: center, modifierFlags: [], timestamp: 0,
+                windowNumber: window.windowNumber, context: nil, eventNumber: 0, clickCount: 0, pressure: 0) {
+                NSApp.sendEvent(event)
+            }
+            try? await Task.sleep(nanoseconds: 350_000_000)
+            hosting.layoutSubtreeIfNeeded()
+            let landed = before.flatMap { b in capture(hosting).map { differingPixels(b, $0) } } ?? 0
+            if landed > 20 {
+                check("hover-does-not-drive-bar", PanelRootView.debugDetailBarID == nil,
+                      "bar=\(PanelRootView.debugDetailBarID ?? "nil")")
+            } else {
+                skip("hover-does-not-drive-bar", "hover not deliverable (diff=\(landed))")
+            }
+        } else {
+            skip("hover-does-not-drive-bar", "no tile frame available")
+        }
+
+        // Bar returns when the truncated tile is reselected.
+        model.selectedIndex = longIndex
+        try? await Task.sleep(nanoseconds: 450_000_000)
+        check("detail-bar-returns-on-reselect", PanelRootView.debugDetailBarID == "net-\(longID)")
+
+        // Zoom gate: drill into the long network and zoom its long DNS-domain status tile.
+        model.push(.network(id: longID))
+        try? await Task.sleep(nanoseconds: 400_000_000)
+        if let dnsIndex = model.visibleTiles.firstIndex(where: { $0.id == "dns-\(longID)" }) {
+            model.selectedIndex = dnsIndex
+            try? await Task.sleep(nanoseconds: 450_000_000)
+            check("detail-bar-on-truncated-status-tile", PanelRootView.debugDetailBarID == "dns-\(longID)",
+                  "bar=\(PanelRootView.debugDetailBarID ?? "nil")")
+            model.executeSelected() // zooms the status tile
+            try? await Task.sleep(nanoseconds: 400_000_000)
+            check("detail-bar-hidden-while-zoomed",
+                  model.zoomedTileID == "dns-\(longID)" && PanelRootView.debugDetailBarID == nil)
+            check("truncation-entry-survives-zoom", PanelRootView.debugTruncation["dns-\(longID)"] == true)
+            sendKey(53) // esc unzooms
+            try? await Task.sleep(nanoseconds: 450_000_000)
+            check("detail-bar-returns-after-unzoom",
+                  model.zoomedTileID == nil && PanelRootView.debugDetailBarID == "dns-\(longID)")
+        } else {
+            check("truncation-dns-tile-present", false, "ids=\(model.visibleTiles.map(\.id))")
+        }
+        model.pop() // back to root
+
+        // Join-dialog gate.
+        model.resetToRoot()
+        model.selectedIndex = longIndex
+        try? await Task.sleep(nanoseconds: 450_000_000)
+        if let joinTile = model.visibleTiles.first(where: { $0.id == "join-prompt" }) {
+            model.execute(joinTile)
+            try? await Task.sleep(nanoseconds: 400_000_000)
+            check("detail-bar-hidden-while-join-dialog",
+                  model.joinDialog != nil && PanelRootView.debugDetailBarID == nil)
+            sendKey(53)
+            try? await Task.sleep(nanoseconds: 400_000_000)
+            model.selectedIndex = longIndex
+            try? await Task.sleep(nanoseconds: 450_000_000)
+            check("detail-bar-returns-after-join-dialog",
+                  model.joinDialog == nil && PanelRootView.debugDetailBarID == "net-\(longID)")
+        }
+
+        // Leave a clean root with a fitting selection so downstream checks see no bar.
+        model.resetToRoot()
+        model.selectedIndex = fittingIndex
+        try? await Task.sleep(nanoseconds: 300_000_000)
     }
 
     /// Service unreachable: pulsing waiting tile, dismissible overlay, auto-close on recovery.
@@ -652,10 +793,20 @@ final class SelfTest {
               model.currentScreen == .settings && model.query.isEmpty,
               "screen=\(model.currentScreen) query=\(model.query)")
         check("settings-breadcrumb", model.breadcrumb == ["myZT", "Settings"])
-        check("settings-three-toggle-tiles",
-              model.visibleTiles.count == 3 && model.visibleTiles.allSatisfy(\.isToggle),
+        check("settings-four-toggle-tiles",
+              model.visibleTiles.count == 4 && model.visibleTiles.allSatisfy(\.isToggle),
               "tiles=\(model.visibleTiles.map(\.id))")
-        check("settings-section-labeled", model.visibleSections.map(\.label) == ["NOTIFICATIONS"])
+        check("settings-section-labeled",
+              model.visibleSections.map(\.label) == ["STARTUP", "NOTIFICATIONS"])
+        // Read-only in both modes: the live smoke run never activates the login-item toggle.
+        check("settings-start-at-login-tile",
+              model.visibleTiles.contains { $0.id == "start-at-login" && $0.isToggle })
+        if let tile = model.visibleTiles.first(where: { $0.id == "start-at-login" }) {
+            check("settings-start-at-login-reflects-state",
+                  tile.toggleOn == model.isLoginItemEnabled
+                  && tile.subtitle.hasPrefix(model.isLoginItemEnabled ? "On" : "Off"),
+                  "tile=\(tile.subtitle) enabled=\(model.isLoginItemEnabled)")
+        }
         if let hosting = panel.contentViewForTesting {
             try? await Task.sleep(nanoseconds: 300_000_000)
             hosting.layoutSubtreeIfNeeded()
@@ -715,7 +866,8 @@ final class SelfTest {
         check("notify-permission-asked-exactly-once", recorder.authorizationRequests == 1,
               "requests=\(recorder.authorizationRequests)")
         check("notify-toggle-tiles-show-on",
-              model.visibleTiles.allSatisfy { $0.toggleOn && $0.subtitle.hasPrefix("On") })
+              model.visibleTiles.filter { $0.id.hasPrefix("setting-") }
+                  .allSatisfy { $0.toggleOn && $0.subtitle.hasPrefix("On") })
 
         // Panel hidden: events become system notifications.
         panel.hide()
@@ -800,6 +952,88 @@ final class SelfTest {
         check("notify-blocked-stays-on-settings-and-off",
               model.currentScreen == .settings && !model.isNotificationEnabled(.connected))
         recorder.state = .granted
+        model.resetToRoot()
+        await ensurePanelVisible()
+        try? await Task.sleep(nanoseconds: 300_000_000)
+    }
+
+    /// Start at Login toggle, approval dialog and external-state refresh through the real tiles.
+    /// Fake manager only: the real login-item database is never touched.
+    private func runLoginItemPhase() async {
+        guard let manager = model.loginItem as? FakeLoginItemManager else {
+            check("login-hermetic-manager", false, "model does not use the fake login-item manager")
+            return
+        }
+        await ensurePanelVisible()
+        model.resetToRoot()
+        model.openSettings()
+
+        func loginTile() -> Tile? { model.visibleTiles.first { $0.id == "start-at-login" } }
+
+        check("login-off-by-default",
+              loginTile()?.toggleOn == false && loginTile()?.subtitle.hasPrefix("Off") == true
+              && manager.registerCalls == 0)
+
+        // On through the real tile, then Off again.
+        if let tile = loginTile() { model.execute(tile) }
+        check("login-enable-registers-once", manager.registerCalls == 1 && model.isLoginItemEnabled)
+        check("login-tile-shows-on",
+              loginTile()?.toggleOn == true && loginTile()?.subtitle.hasPrefix("On") == true)
+        if let tile = loginTile() { model.execute(tile) }
+        check("login-disable-unregisters-once",
+              manager.unregisterCalls == 1 && !model.isLoginItemEnabled)
+        check("login-tile-shows-off",
+              loginTile()?.toggleOn == false && loginTile()?.subtitle.hasPrefix("Off") == true)
+
+        // Approval needed: confirmation dialog, toggle stays Off, Open Settings opens the pane.
+        manager.stateAfterRegister = .requiresApproval
+        let opened = manager.settingsOpened
+        if let tile = loginTile() { model.execute(tile) }
+        check("login-approval-dialog-shown",
+              model.pendingConfirmation?.kind == .blockedLoginItem
+              && model.confirmationFocus == .confirm)
+        check("login-approval-dialog-title",
+              model.confirmationTile?.title == "Login item needs approval")
+        check("login-approval-confirm-label", model.pendingConfirmation?.confirmLabel == "Open Settings")
+        check("login-approval-toggle-stays-off", !model.isLoginItemEnabled)
+        model.cancelConfirmation()
+        check("login-approval-cancel-opens-nothing", manager.settingsOpened == opened)
+        if let tile = loginTile() { model.execute(tile) }
+        check("login-approval-dialog-shown-again",
+              model.pendingConfirmation?.kind == .blockedLoginItem)
+        model.activateConfirmationFocus() // focus starts on Open Settings
+        check("login-approval-open-settings-called-once", manager.settingsOpened == opened + 1)
+        check("login-approval-stays-on-settings-and-off",
+              model.currentScreen == .settings && !model.isLoginItemEnabled)
+
+        // Enabling after the user approved in System Settings works without a dialog.
+        manager.stateAfterRegister = .enabled
+        manager.state = .notRegistered
+        model.resetToRoot()
+        model.openSettings()
+        if let tile = loginTile() { model.execute(tile) }
+        check("login-enable-after-approval-no-dialog",
+              model.isLoginItemEnabled && model.pendingConfirmation == nil)
+
+        // External changes (System Settings) are picked up on panel show and Settings entry.
+        manager.state = .notRegistered
+        panel.hide()
+        panel.show()
+        try? await Task.sleep(nanoseconds: 300_000_000)
+        model.openSettings()
+        check("login-external-disable-seen-on-show",
+              !model.isLoginItemEnabled && loginTile()?.toggleOn == false)
+        manager.state = .enabled
+        let registers = manager.registerCalls
+        model.resetToRoot()
+        model.openSettings()
+        check("login-external-enable-seen-on-settings-entry",
+              model.isLoginItemEnabled && loginTile()?.toggleOn == true)
+        check("login-external-enable-no-register-call", manager.registerCalls == registers)
+
+        // Leave things as the later phases expect: registered nowhere, toggle Off.
+        if let tile = loginTile() { model.execute(tile) }
+        check("login-cleanup-off", !model.isLoginItemEnabled && manager.state == .notRegistered)
         model.resetToRoot()
         await ensurePanelVisible()
         try? await Task.sleep(nanoseconds: 300_000_000)
@@ -903,7 +1137,7 @@ final class SelfTest {
               !model.connectingOverlay && model.query == "copy"
               && model.currentScreen == .network(id: testNetworkID))
         model.query = ""
-        if let info = model.visibleTiles.first(where: { $0.id == "eth-\(testNetworkID)" }) {
+        if let info = model.visibleTiles.first(where: { $0.id == "status-\(testNetworkID)" }) {
             model.execute(info)
             check("info-zoom-works-while-connecting", model.zoomedTileID == info.id)
             sendKey(53)
@@ -1061,6 +1295,20 @@ final class SelfTest {
         let savedOnDisk = (try? String(contentsOfFile: fake.paths.savedNetworksPath, encoding: .utf8)) ?? ""
         check("saved-file-compatible", savedOnDisk.contains(testNetworkID) && savedOnDisk.contains("settings"))
         model.resetToRoot()
+        check("disconnected-tile-in-networks-section",
+              model.visibleSections.first { $0.id == "networks" }?.tiles
+                  .contains { $0.id == "saved-\(testNetworkID)" } == true)
+        let disconnectedTile = model.visibleTiles.first { $0.id == "saved-\(testNetworkID)" }
+        check("disconnected-tile-network-label", disconnectedTile?.title.hasPrefix("Network ") == true)
+        check("disconnected-tile-marks-disconnected",
+              disconnectedTile?.subtitle.contains("Disconnected") == true)
+        model.query = "connect"
+        check("connect-query-selects-disconnected",
+              model.visibleTiles[model.selectedIndex].id == "saved-\(testNetworkID)")
+        model.query = "network"
+        check("network-query-selects-disconnected",
+              model.visibleTiles[model.selectedIndex].id == "saved-\(testNetworkID)")
+        model.query = ""
         if let savedTile = model.visibleTiles.first(where: { $0.id == "saved-\(testNetworkID)" }) {
             model.execute(savedTile)
             if let reconnect = model.visibleTiles.first(where: { $0.id == "reconnect-\(testNetworkID)" }) {
