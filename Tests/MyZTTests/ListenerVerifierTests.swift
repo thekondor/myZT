@@ -22,6 +22,7 @@ final class StubVerifier: ListenerVerifier, @unchecked Sendable {
 
 final class NetstatParserTests: XCTestCase {
     // Rows in the shape `netstat -anv -p tcp` prints (columns trimmed to what the parser reads).
+    // swiftlint:disable:next line_length
     private let header = "Proto Recv-Q Send-Q  Local Address          Foreign Address        (state)          rxbytes      txbytes  rhiwat  shiwat          process:pid    state  options\n"
     private func row(_ proto: String, _ local: String, _ state: String, _ owner: String) -> String {
         "\(proto)      0      0  \(local)   *.*   \(state)     0   0  131072  131072     \(owner)    00080 00000202 0000000000000acb\n"

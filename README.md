@@ -31,8 +31,9 @@ Independent client, **not an official ZeroTier product**.
 - Lives in the menu bar; the panel hides on focus loss
 - Optional system notifications for connected, disconnected and SSO-required (off by default)
 - Optional Start at Login, menu bar only (off by default)
+- Shortcuts actions **Connect to Network** and **Disconnect Network**: pick a network inline, saved networks reconnect with their remembered settings; the panel stays closed unless you turn on Show Panel in Settings
 
-Requires macOS 13 or newer and [ZeroTier One](https://www.zerotier.com/download/) running.
+Requires macOS 26 or newer and [ZeroTier One](https://www.zerotier.com/download/) running.
 
 ## License
 

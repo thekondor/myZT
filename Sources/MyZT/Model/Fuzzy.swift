@@ -39,6 +39,11 @@ enum NetworkID {
     static func isComplete(_ input: String) -> Bool {
         sanitized(input).count == length
     }
+
+    /// Strict form for externally supplied IDs (Shortcuts): no sanitization, exactly 16 lowercase hex.
+    static func isValid(_ input: String) -> Bool {
+        input.count == length && input.allSatisfy { "0123456789abcdef".contains($0) }
+    }
 }
 
 /// SSO links come from the service response, which is not trusted to name a safe destination:

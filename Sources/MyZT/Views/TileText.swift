@@ -5,6 +5,8 @@ import SwiftUI
 
 /// Renders 16-hex network IDs inside tile text in a monospaced face at the surrounding size.
 enum TileText {
+    // Literal pattern: a failure is a programmer error, so crashing is correct.
+    // swiftlint:disable:next force_try
     private static let networkIDPattern = try! NSRegularExpression(pattern: "\\b[0-9a-f]{16}\\b")
 
     static func attributed(_ text: String, size: CGFloat, weight: Font.Weight,

@@ -27,6 +27,7 @@ final class FakeZeroTierService: @unchecked Sendable {
     private var failNextPostStatus: Int?
     private var failPostsRemaining = 0
     private var requestLog: [String] = []
+    private var bodyLog: [String] = []
 
     init() {
         directory = NSTemporaryDirectory() + "myzt-fake-\(UUID().uuidString)"
@@ -171,7 +172,10 @@ final class FakeZeroTierService: @unchecked Sendable {
     /// "METHOD /path" for every request the fake has answered or dropped, oldest first.
     var requests: [String] { locked { requestLog } }
 
-    func resetRequests() { locked { requestLog = [] } }
+    /// Request body per logged request, same order as `requests` ("" for bodyless requests).
+    var requestBodies: [String] { locked { bodyLog } }
+
+    func resetRequests() { locked { requestLog = []; bodyLog = [] } }
 
     private func locked<T>(_ body: () -> T) -> T {
         lock.lock(); defer { lock.unlock() }
@@ -252,6 +256,8 @@ final class FakeZeroTierService: @unchecked Sendable {
     private static func parse(_ data: Data) -> Request? {
         let separator = Data("\r\n\r\n".utf8)
         guard let range = data.range(of: separator) else { return nil }
+        // Lossy decoding is fine for a test server's request head.
+        // swiftlint:disable:next optional_data_string_conversion
         let head = String(decoding: data[data.startIndex..<range.lowerBound], as: UTF8.self)
         var lines = head.components(separatedBy: "\r\n")
         let requestLine = lines.removeFirst().split(separator: " ", omittingEmptySubsequences: true)
@@ -275,6 +281,8 @@ final class FakeZeroTierService: @unchecked Sendable {
     private func respond(to request: Request, on connection: NWConnection) {
         let (reply, delay, drop): (Reply?, TimeInterval, Bool) = locked {
             requestLog.append("\(request.method) \(request.path)")
+            // swiftlint:disable:next optional_data_string_conversion
+            bodyLog.append(String(decoding: request.body, as: UTF8.self)) // log only; lossy is fine
             if dropConnections { return (nil, 0, true) }
             return (route(request), responseDelay, false)
         }

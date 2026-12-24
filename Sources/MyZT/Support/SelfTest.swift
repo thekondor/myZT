@@ -275,7 +275,8 @@ final class SelfTest {
         // Fuzzy filter keeps pinned networks, selects first selectable action.
         model.resetToRoot()
         model.query = "jnn"
-        check("fuzzy-keeps-pinned", model.pinnedTiles.count == max(1, snap.state.networks.count) || !model.pinnedTiles.isEmpty)
+        check("fuzzy-keeps-pinned",
+              model.pinnedTiles.count == model.snapshot.state.networks.count)
         check("fuzzy-selects-join-prompt",
               model.visibleTiles[model.selectedIndex].id == "join-prompt")
         model.executeSelected()
@@ -395,6 +396,8 @@ final class SelfTest {
 
         if let fake { await runLifecycle(fake) }
 
+        if let fake { await runAutomationPhase(fake) }
+
         if let fake { await runTruncationPhase(fake) }
 
         // About shows the live service version.
@@ -441,6 +444,211 @@ final class SelfTest {
         } else {
             NSApp.terminate(nil)
         }
+    }
+
+    /// Shortcuts automation surface: bridge-driven connect/disconnect against the fake service,
+    /// view/visibility preservation, picker queries and the tray-only launch guard.
+    private func runAutomationPhase(_ fake: FakeZeroTierService) async {
+        check("automation-bridge-wired", AutomationBridge.model === model)
+        fake.setConnectDelay(nil)
+        fake.resetRequests()
+        model.resetToRoot()
+
+        // Fresh join of an unknown ID; invalid IDs are refused without a request.
+        check("automation-invalid-id-refused", !model.automationConnect(id: "nothexid"))
+        check("automation-connect-unknown-joins", model.automationConnect(id: testNetworkID))
+        check("automation-joining-indicator", model.joiningIDs.contains(testNetworkID))
+        await wait("automation-join-listed") {
+            self.model.snapshot.state.networks.contains { $0.id == self.testNetworkID }
+        }
+        fake.connectNow(testNetworkID)
+        await wait("automation-join-ok") { self.model.network(self.testNetworkID)?.status == "OK" }
+        let joinPosts = { fake.requests.filter { $0 == "POST /network/\(self.testNetworkID)" }.count }
+        check("automation-join-single-post", joinPosts() == 1, "posts=\(joinPosts())")
+        check("automation-connect-joined-noop",
+              model.automationConnect(id: testNetworkID) && joinPosts() == 1)
+
+        // A distinctive flag, so the reconnect body proves the remembered settings are posted.
+        model.backend.toggle(testNetworkID, field: .allowDefault, value: true)
+        await wait("automation-flag-set") { self.model.network(self.testNetworkID)?.allowDefault == true }
+
+        // Disconnect from a drill-down on another network: no confirmation, no navigation.
+        model.push(.network(id: "8286ac0e4c123456"))
+        model.query = "allow"
+        let stack = model.stack
+        let selection = model.selectedIndex
+        check("automation-disconnect-unattended",
+              model.automationDisconnect(id: testNetworkID) && model.pendingConfirmation == nil)
+        await wait("automation-disconnect-saved") {
+            self.model.snapshot.savedNetworks.contains { $0.id == self.testNetworkID }
+        }
+        check("automation-disconnect-keeps-view",
+              model.stack == stack && model.query == "allow" && model.selectedIndex == selection
+              && model.currentScreen == .network(id: "8286ac0e4c123456"),
+              "screen=\(model.currentScreen) query=\(model.query)")
+
+        // Reconnect through automation posts the remembered flags.
+        model.resetToRoot()
+        fake.resetRequests()
+        check("automation-connect-saved-reconnects", model.automationConnect(id: testNetworkID))
+        await wait("automation-reconnect-listed") {
+            self.model.snapshot.state.networks.contains { $0.id == self.testNetworkID }
+        }
+        let reconnectBody = zip(fake.requests, fake.requestBodies)
+            .reversed().first { $0.0 == "POST /network/\(testNetworkID)" }?.1 ?? ""
+        check("automation-reconnect-carries-flags", reconnectBody.contains("\"allowDefault\":true"),
+              "body=\(reconnectBody)")
+        fake.connectNow(testNetworkID)
+        await wait("automation-reconnect-ok") { self.model.network(self.testNetworkID)?.status == "OK" }
+
+        // Joined AND saved (reconnect keeps the saved entry): the picker must not duplicate it.
+        let overlapEntities = (try? await ZTNetworkQuery().allEntities()) ?? []
+        check("automation-picker-joined-and-saved-once",
+              overlapEntities.filter { $0.id == testNetworkID }.count == 1
+              && Set(overlapEntities.map(\.id)).count == overlapEntities.count,
+              "ids=\(overlapEntities.map(\.id))")
+
+        // Disconnect again, then a not-joined no-op must not send another DELETE.
+        model.automationDisconnect(id: testNetworkID)
+        await wait("automation-second-disconnect-saved") {
+            self.model.snapshot.savedNetworks.contains { $0.id == self.testNetworkID }
+        }
+        let deletes = fake.requests.filter { $0 == "DELETE /network/\(testNetworkID)" }.count
+        check("automation-disconnect-not-joined-noop",
+              model.automationDisconnect(id: testNetworkID)
+              && fake.requests.filter { $0 == "DELETE /network/\(self.testNetworkID)" }.count == deletes)
+
+        // Picker surface: joined + saved listed; stored IDs resolve even when unknown.
+        let suggested = (try? await ZTNetworkQuery().suggestedEntities()) ?? []
+        check("automation-picker-lists-joined-and-saved",
+              suggested.contains { $0.id == "8286ac0e4c123456" }
+              && suggested.contains { $0.id == testNetworkID })
+        let enumerable = (try? await ZTNetworkQuery().allEntities()) ?? []
+        check("automation-picker-enumerable-inline",
+              enumerable.contains { $0.id == "8286ac0e4c123456" }
+              && enumerable.contains { $0.id == testNetworkID })
+        let resolved = (try? await ZTNetworkQuery().entities(for: [testNetworkID, "ffffffffffffffff", "bad"])) ?? []
+        check("automation-picker-resolves-stored-ids",
+              resolved.count == 2 && resolved.contains { $0.id == "ffffffffffffffff" },
+              "resolved=\(resolved.map(\.id))")
+
+        // Hidden panel: automation neither shows it nor announces. Let any visible-phase toast
+        // expire first so the quiet check is not reading a stale one.
+        await wait("automation-toast-cleared") { self.model.toast == nil }
+        panel.hide()
+        model.automationConnect(id: testNetworkID)
+        await wait("automation-hidden-reconnect-listed") {
+            self.model.snapshot.state.networks.contains { $0.id == self.testNetworkID }
+        }
+        fake.connectNow(testNetworkID)
+        await wait("automation-hidden-reconnect-ok") { self.model.network(self.testNetworkID)?.status == "OK" }
+        check("automation-hidden-stays-hidden", !panel.isVisible && !model.panelVisible)
+        check("automation-hidden-quiet", model.toast == nil)
+
+        // The requestShow seam reaches the real panel (wired by PanelController.init).
+        model.requestShow()
+        check("automation-request-show-seam-wired", panel.isVisible && model.panelVisible)
+        panel.hide()
+
+        // Setting on: a successful run summons the hidden panel; a visible one keeps its view.
+        model.toggleAutomationPanel()
+        model.automationDisconnect(id: testNetworkID)
+        check("automation-setting-on-shows-panel", panel.isVisible && model.panelVisible)
+        check("automation-setting-on-shows-root", model.currentScreen == .root && model.query.isEmpty)
+        model.push(.about)
+        model.query = "zero"
+        let aboutStack = model.stack
+        model.automationConnect(id: testNetworkID)
+        check("automation-setting-on-visible-keeps-view",
+              model.stack == aboutStack && model.query == "zero" && panel.isVisible)
+        model.toggleAutomationPanel()
+        panel.hide()
+        model.automationDisconnect(id: testNetworkID)
+        check("automation-setting-off-stays-hidden", !panel.isVisible && !model.panelVisible)
+        panel.show()
+
+        // Launch-window guard: intent activity cancels the pending show; without it the show fires.
+        panel.hide()
+        if let delegate = NSApp.delegate as? AppDelegate {
+            delegate.armLaunchShow()
+            AutomationBridge.onActivity?()
+            try? await Task.sleep(nanoseconds: 350_000_000)
+            check("intent-activity-suppresses-launch-show", !panel.isVisible)
+            delegate.armLaunchShow()
+            try? await Task.sleep(nanoseconds: 350_000_000)
+            check("launch-show-fires-without-activity", panel.isVisible)
+            // Late activity reverts a fired, unattended launch show inside the window.
+            AutomationBridge.onActivity?()
+            check("late-activity-reverts-unattended-show", !panel.isVisible)
+            // A panel the user interacted with is never reverted.
+            delegate.armLaunchShow()
+            try? await Task.sleep(nanoseconds: 350_000_000)
+            sendKey(124) // right arrow: real interaction, no navigation side effect at root
+            AutomationBridge.onActivity?()
+            check("late-activity-keeps-interacted-panel", panel.isVisible)
+            // Outside the window a manual launch's panel is left alone.
+            delegate.armLaunchShow()
+            try? await Task.sleep(nanoseconds: 350_000_000)
+            delegate.unattendedShowAt = Date().addingTimeInterval(-60)
+            AutomationBridge.onActivity?()
+            check("late-activity-outside-window-keeps-panel", panel.isVisible)
+
+            // Long-running app: a reopen or second-instance request right after intent activity
+            // comes from the automation (Shortcuts) and is skipped while the setting is off.
+            panel.hide()
+            AutomationBridge.onActivity?()
+            _ = delegate.applicationShouldHandleReopen(NSApp, hasVisibleWindows: false)
+            check("reopen-after-activity-stays-hidden", !panel.isVisible)
+            delegate.showPanelFromSecondInstance()
+            check("second-instance-after-activity-stays-hidden", !panel.isVisible)
+            // Without recent activity both still show the panel.
+            delegate.lastAutomationActivity = Date().addingTimeInterval(-60)
+            _ = delegate.applicationShouldHandleReopen(NSApp, hasVisibleWindows: false)
+            check("reopen-without-activity-shows", panel.isVisible)
+            // Activity just after a reopen show reverts it, however long the app has run.
+            AutomationBridge.onActivity?()
+            check("activity-after-reopen-reverts", !panel.isVisible)
+            delegate.lastAutomationActivity = Date().addingTimeInterval(-60)
+            delegate.showPanelFromSecondInstance()
+            check("second-instance-without-activity-shows", panel.isVisible)
+            AutomationBridge.onActivity?()
+            check("activity-after-second-instance-reverts", !panel.isVisible)
+            // Setting on: the automation may show the panel, so a reopen is not skipped.
+            model.toggleAutomationPanel()
+            AutomationBridge.onActivity?()
+            _ = delegate.applicationShouldHandleReopen(NSApp, hasVisibleWindows: false)
+            check("reopen-after-activity-setting-on-shows", panel.isVisible)
+            model.toggleAutomationPanel()
+            delegate.lastAutomationActivity = nil
+            delegate.unattendedShowAt = nil
+
+            // Shortcuts reopens the app just before the intent arrives: with the setting off that
+            // reopen never shows the panel (no flash); a launcher's or the Dock's reopen still does.
+            panel.hide()
+            delegate.handleReopen(sender: "BackgroundShortcutRunner")
+            check("shortcuts-reopen-stays-hidden", !panel.isVisible)
+            delegate.handleReopen(sender: "com.example.launcher")
+            check("other-sender-reopen-shows", panel.isVisible)
+            panel.hide()
+            model.toggleAutomationPanel()
+            delegate.handleReopen(sender: "BackgroundShortcutRunner")
+            check("shortcuts-reopen-setting-on-shows", panel.isVisible)
+            model.toggleAutomationPanel()
+            delegate.unattendedShowAt = nil
+        } else {
+            check("intent-launch-guard-delegate", false)
+        }
+
+        // Restore the state the lifecycle phase left: test network neither joined nor saved.
+        model.automationDisconnect(id: testNetworkID)
+        await wait("automation-cleanup-saved") {
+            self.model.snapshot.savedNetworks.contains { $0.id == self.testNetworkID }
+        }
+        model.backend.forget(testNetworkID)
+        await wait("automation-cleanup-forgotten") {
+            !self.model.snapshot.savedNetworks.contains { $0.id == self.testNetworkID }
+        }
+        model.resetToRoot()
     }
 
     /// Truncated-tile reveal: truncation detection/aggregation and the keyboard-selection detail
@@ -793,11 +1001,11 @@ final class SelfTest {
               model.currentScreen == .settings && model.query.isEmpty,
               "screen=\(model.currentScreen) query=\(model.query)")
         check("settings-breadcrumb", model.breadcrumb == ["myZT", "Settings"])
-        check("settings-four-toggle-tiles",
-              model.visibleTiles.count == 4 && model.visibleTiles.allSatisfy(\.isToggle),
+        check("settings-five-toggle-tiles",
+              model.visibleTiles.count == 5 && model.visibleTiles.allSatisfy(\.isToggle),
               "tiles=\(model.visibleTiles.map(\.id))")
         check("settings-section-labeled",
-              model.visibleSections.map(\.label) == ["STARTUP", "NOTIFICATIONS"])
+              model.visibleSections.map(\.label) == ["STARTUP", "AUTOMATION", "NOTIFICATIONS"])
         // Read-only in both modes: the live smoke run never activates the login-item toggle.
         check("settings-start-at-login-tile",
               model.visibleTiles.contains { $0.id == "start-at-login" && $0.isToggle })
@@ -806,6 +1014,14 @@ final class SelfTest {
                   tile.toggleOn == model.isLoginItemEnabled
                   && tile.subtitle.hasPrefix(model.isLoginItemEnabled ? "On" : "Off"),
                   "tile=\(tile.subtitle) enabled=\(model.isLoginItemEnabled)")
+        }
+        check("settings-automation-panel-tile",
+              model.visibleTiles.contains { $0.id == "setting-automation-panel" && $0.isToggle })
+        if let tile = model.visibleTiles.first(where: { $0.id == "setting-automation-panel" }) {
+            check("settings-automation-panel-reflects-state",
+                  tile.toggleOn == model.isAutomationPanelEnabled
+                  && tile.subtitle.hasPrefix(model.isAutomationPanelEnabled ? "On" : "Off"),
+                  "tile=\(tile.subtitle) enabled=\(model.isAutomationPanelEnabled)")
         }
         if let hosting = panel.contentViewForTesting {
             try? await Task.sleep(nanoseconds: 300_000_000)
@@ -852,6 +1068,23 @@ final class SelfTest {
               NotificationEvent.allCases.allSatisfy { !model.isNotificationEnabled($0) })
         check("notify-no-prompt-before-opt-in", recorder.authorizationRequests == 0)
 
+        // Automation Show Panel toggle: a plain flip with no permission flow (hermetic only).
+        check("automation-panel-off-by-default", !model.isAutomationPanelEnabled)
+        model.openSettings()
+        if let tile = model.visibleTiles.first(where: { $0.id == "setting-automation-panel" }) {
+            model.execute(tile)
+            check("automation-panel-flips-on", model.isAutomationPanelEnabled
+                  && model.visibleTiles.first { $0.id == "setting-automation-panel" }?.toggleOn == true)
+            if let onTile = model.visibleTiles.first(where: { $0.id == "setting-automation-panel" }) {
+                model.execute(onTile)
+            }
+            check("automation-panel-flips-back-off", !model.isAutomationPanelEnabled)
+        } else {
+            check("automation-panel-flips-on", false, "no automation tile in Settings")
+        }
+        check("automation-panel-flip-no-permission", recorder.authorizationRequests == 0)
+        model.resetToRoot()
+
         // Turn all three on through the Settings tiles. Tiles are executed directly (the key path is
         // covered by the shortcut checks), so a stray focus loss cannot swallow the input.
         await ensurePanelVisible()
@@ -866,7 +1099,7 @@ final class SelfTest {
         check("notify-permission-asked-exactly-once", recorder.authorizationRequests == 1,
               "requests=\(recorder.authorizationRequests)")
         check("notify-toggle-tiles-show-on",
-              model.visibleTiles.filter { $0.id.hasPrefix("setting-") }
+              model.visibleTiles.filter { if case .setting = $0.kind { return true }; return false }
                   .allSatisfy { $0.toggleOn && $0.subtitle.hasPrefix("On") })
 
         // Panel hidden: events become system notifications.

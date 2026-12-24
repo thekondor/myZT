@@ -134,8 +134,7 @@ enum TokenDiscovery {
             for p in paths.globalTokenCandidates {
                 if FileManager.default.fileExists(atPath: p),
                     let t = usable(elevator.elevatedCopyToken(fromGlobalPath: p)?
-                        .trimmingCharacters(in: .whitespacesAndNewlines))
-                {
+                        .trimmingCharacters(in: .whitespacesAndNewlines)) {
                     token = t
                     cacheToken(t, paths: paths)
                     break
@@ -164,9 +163,8 @@ enum TokenDiscovery {
     /// Each copy is written owner-only (0600) in a 0700 directory.
     private static func cacheToken(_ token: String, paths: ServicePaths) {
         for p in paths.userTokenCandidates {
-            if !PrivateFiles.write(Data(token.utf8), to: p) {
-                NSLog("myZT: could not cache the service token at a user path")
-            }
+            let written = PrivateFiles.write(Data(token.utf8), to: p)
+            if !written { NSLog("myZT: could not cache the service token at a user path") }
         }
     }
 }

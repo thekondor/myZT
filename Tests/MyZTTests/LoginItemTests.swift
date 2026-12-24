@@ -73,7 +73,7 @@ final class LoginItemTests: XCTestCase {
     func testSettingsShowsStartupSectionWithToggleOffByDefault() {
         makeModel()
         model.openSettings()
-        XCTAssertEqual(model.visibleSections.map(\.label), ["STARTUP", "NOTIFICATIONS"])
+        XCTAssertEqual(model.visibleSections.map(\.label), ["STARTUP", "AUTOMATION", "NOTIFICATIONS"])
         XCTAssertEqual(model.visibleTiles.first?.id, "start-at-login")
         let tile = loginTile!
         XCTAssertTrue(tile.isToggle)

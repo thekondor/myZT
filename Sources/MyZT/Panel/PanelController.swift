@@ -45,14 +45,16 @@ final class PanelController: NSObject, NSWindowDelegate {
         self.model = model
         super.init()
         model.requestHide = { [weak self] in self?.hide() }
+        model.requestShow = { [weak self] in self?.show() }
         model.requestFocusInput = { [weak self] in self?.focusInput() }
     }
 
     func toggle() {
-        isVisible ? hide() : show()
+        if isVisible { hide() } else { show() }
     }
 
     func show() {
+        diagLog.info("panel.show background=\(self.background, privacy: .public)")
         model.resetToRoot()
         let hosting = NSHostingView(rootView: PanelRootView(model: model))
         if panel == nil {
@@ -109,6 +111,7 @@ final class PanelController: NSObject, NSWindowDelegate {
         removeKeyMonitor()
         keyMonitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self] event in
             guard let self, self.isVisible else { return event }
+            self.model.onUserInteraction?()
             return self.handleKey(event) ? nil : event
         }
     }

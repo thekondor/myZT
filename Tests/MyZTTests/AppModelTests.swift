@@ -9,6 +9,7 @@ final class FakeBackend: ServiceBackend {
     var onSnapshot: ((ServiceSnapshot) -> Void)?
     var snapshot = ServiceSnapshot()
     var calls: [String] = []
+    var reconnects: [SavedNetwork] = []
     var applyToggles = true
 
     func start() {}
@@ -47,6 +48,7 @@ final class FakeBackend: ServiceBackend {
 
     func reconnect(_ saved: SavedNetwork) {
         calls.append("reconnect:\(saved.id)")
+        reconnects.append(saved)
     }
 
     func forget(_ id: String) {

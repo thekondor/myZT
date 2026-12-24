@@ -72,10 +72,10 @@ final class NotificationSettingsTests: XCTestCase {
         model.openSettings()
         XCTAssertEqual(model.currentScreen, .settings)
         XCTAssertEqual(model.breadcrumb, ["myZT", "Settings"])
-        XCTAssertEqual(model.visibleSections.map(\.label), ["STARTUP", "NOTIFICATIONS"])
+        XCTAssertEqual(model.visibleSections.map(\.label), ["STARTUP", "AUTOMATION", "NOTIFICATIONS"])
         XCTAssertEqual(model.visibleTiles.map(\.id),
-                       ["start-at-login", "setting-connected", "setting-disconnected",
-                        "setting-authRequired"])
+                       ["start-at-login", "setting-automation-panel", "setting-connected",
+                        "setting-disconnected", "setting-authRequired"])
         for tile in model.visibleTiles {
             XCTAssertTrue(tile.isToggle)
             XCTAssertFalse(tile.toggleOn, "off by default: \(tile.id)")

@@ -61,6 +61,7 @@ enum TileKind: Equatable {
     case settings
     case setting(NotificationEvent)
     case startAtLogin
+    case automationPanel
     /// Only used as a confirmation: notifications are blocked, offer System Settings.
     case blockedNotifications
     /// Only used as a confirmation: the login item needs approval, offer Login Items settings.
@@ -268,8 +269,13 @@ final class AppModel: ObservableObject {
     private let preferences: PreferencesStore
     /// The real system login-item state; the Start at Login toggle displays this, never a preference.
     @Published private(set) var loginItemState: LoginItemState = .notRegistered
+    @Published private(set) var automationPanelEnabled = false
+    static let automationPanelKey = "automation.showPanel"
     var requestHide: () -> Void = {}
+    var requestShow: () -> Void = {}
     var requestFocusInput: () -> Void = {}
+    /// Set by `AppDelegate`: deliberate user input clears the unattended-launch-show provenance.
+    var onUserInteraction: (() -> Void)?
 
     init(backend: ServiceBackend, notifier: Notifier,
          preferences: PreferencesStore = InMemoryPreferences(),
@@ -284,6 +290,7 @@ final class AppModel: ObservableObject {
             preferences.bool(forKey: $0.defaultsKey)
         })
         loginItemState = loginItem.state
+        automationPanelEnabled = preferences.bool(forKey: Self.automationPanelKey)
         backend.onSnapshot = { [weak self] snapshot in
             self?.apply(snapshot)
         }
@@ -520,6 +527,16 @@ final class AppModel: ObservableObject {
         pendingConfirmation = Confirmation(kind: .blockedLoginItem)
     }
 
+    // MARK: Automation panel
+
+    var isAutomationPanelEnabled: Bool { automationPanelEnabled }
+
+    /// Flips whether a successful Shortcuts action shows the panel. No permission flow.
+    func toggleAutomationPanel() {
+        automationPanelEnabled.toggle()
+        preferences.set(automationPanelEnabled, forKey: Self.automationPanelKey)
+    }
+
     /// One router for network events: toast while the panel is visible; otherwise a system
     /// notification, only if the user turned that event on.
     private func announce(_ event: NotificationEvent, toast: String, body: String? = nil) {
@@ -528,6 +545,64 @@ final class AppModel: ObservableObject {
         } else if isNotificationEnabled(event) {
             notifier.post(title: "ZeroTier", body: body ?? toast)
         }
+    }
+
+    // MARK: - Shortcuts automation
+
+    /// Automation paths never navigate, open dialogs or announce: snapshots drive all visible
+    /// feedback. The only UI effect is the opt-in Show Panel setting, which summons a hidden
+    /// panel after a successful run. Returns false only for an invalid ID; no-ops return true.
+    @discardableResult
+    func automationConnect(id rawID: String) -> Bool {
+        let id = rawID.lowercased()
+        guard NetworkID.isValid(id) else { return false }
+        let action: String
+        if network(id) == nil, !joiningIDs.contains(id) {
+            joiningIDs.insert(id)
+            if let saved = savedNetwork(id) {
+                backend.reconnect(saved)
+                action = "reconnect-saved"
+            } else {
+                backend.join(id)
+                action = "fresh-join"
+            }
+        } else {
+            action = "no-op (already joined or joining)"
+        }
+        logAutomation("connect", id: id, action: action)
+        presentPanelForAutomation()
+        return true
+    }
+
+    @discardableResult
+    func automationDisconnect(id rawID: String) -> Bool {
+        let id = rawID.lowercased()
+        guard NetworkID.isValid(id) else { return false }
+        let action: String
+        if network(id) != nil || joiningIDs.contains(id) {
+            backend.disconnect(id)
+            action = "disconnect-sent"
+        } else {
+            action = "no-op (not joined)"
+        }
+        logAutomation("disconnect", id: id, action: action)
+        presentPanelForAutomation()
+        return true
+    }
+
+    /// Persisted diagnostics for a Shortcuts action. Only the ID's last 4 digits, never names.
+    private func logAutomation(_ intent: String, id: String, action: String) {
+        diagLog.notice("""
+            automation \(intent, privacy: .public) …\(String(id.suffix(4)), privacy: .public): \
+            \(action, privacy: .public); online=\(self.snapshot.online, privacy: .public) \
+            joined=\(self.snapshot.state.networks.count, privacy: .public) \
+            saved=\(self.snapshot.savedNetworks.count, privacy: .public)
+            """)
+    }
+
+    private func presentPanelForAutomation() {
+        guard isAutomationPanelEnabled, !panelVisible else { return }
+        requestShow()
     }
 
     // MARK: - Join dialog
@@ -720,6 +795,8 @@ final class AppModel: ObservableObject {
             sections = [
                 TileSection(id: "startup", label: "STARTUP",
                             role: .action, tiles: startupTiles()),
+                TileSection(id: "automation", label: "AUTOMATION",
+                            role: .action, tiles: automationTiles()),
                 TileSection(id: "notifications", label: "NOTIFICATIONS",
                             role: .action, tiles: settingsTiles()),
             ]
@@ -1003,6 +1080,14 @@ final class AppModel: ObservableObject {
             symbol: "power.circle", isToggle: true, toggleOn: on, accent: .accent)])
     }
 
+    private func automationTiles() -> [Tile] {
+        let on = isAutomationPanelEnabled
+        return filterByQuery([Tile(
+            id: "setting-automation-panel", kind: .automationPanel, title: "Show Panel",
+            subtitle: (on ? "On" : "Off") + "  ·  Shortcuts runs",
+            symbol: "macwindow", isToggle: true, toggleOn: on, accent: .accent)])
+    }
+
     private func settingsTiles() -> [Tile] {
         let tiles = NotificationEvent.allCases.map { event -> Tile in
             let pending = pendingNotifications.contains(event)
@@ -1025,6 +1110,7 @@ final class AppModel: ObservableObject {
     // MARK: - Execution
 
     func execute(_ tile: Tile) {
+        onUserInteraction?()
         guard !tile.disabled else { return }
         if tile.role == .status {
             activateStatus(tile)
@@ -1045,6 +1131,8 @@ final class AppModel: ObservableObject {
             toggleNotification(event)
         case .startAtLogin:
             toggleLoginItem()
+        case .automationPanel:
+            toggleAutomationPanel()
         case .quit:
             NSApp.terminate(nil)
         case .network(let id):
@@ -1204,10 +1292,8 @@ final class AppModel: ObservableObject {
             }
         }
 
-        for (key, pending) in pendingToggles {
-            if newSnapshot.mutationGeneration > pending.generation {
-                pendingToggles.removeValue(forKey: key)
-            }
+        for (key, pending) in pendingToggles where newSnapshot.mutationGeneration > pending.generation {
+            pendingToggles.removeValue(forKey: key)
         }
 
         snapshot = newSnapshot

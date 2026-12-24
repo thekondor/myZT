@@ -3,6 +3,11 @@
 
 import AppKit
 import UserNotifications
+import os
+
+/// Unified-log diagnostics (subsystem `xyz.kondor.myzt`, category `diag`). Readable even for
+/// `open`-launched apps, where plain NSLog is not; used to trace panel-show and App Intents activity.
+let diagLog = Logger(subsystem: "xyz.kondor.myzt", category: "diag")
 
 /// Where copy tiles put their text. Injected so automated runs never touch the user's pasteboard
 /// (clipboard managers and synced clipboards would see test values and real addresses).

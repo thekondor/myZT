@@ -12,7 +12,10 @@ final class StubURLProtocol: URLProtocol {
             Stub(status: 302, body: Data(), location: location)
         }
         static func json(_ status: Int, _ object: Any) -> Stub {
-            Stub(status: status, body: try! JSONSerialization.data(withJSONObject: object))
+            guard let body = try? JSONSerialization.data(withJSONObject: object) else {
+                preconditionFailure("stub object is not valid JSON: \(object)")
+            }
+            return Stub(status: status, body: body)
         }
     }
 
@@ -41,8 +44,8 @@ final class StubURLProtocol: URLProtocol {
         return String(data: data, encoding: .utf8)
     }
 
-    override class func canInit(with request: URLRequest) -> Bool { true }
-    override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
+    override static func canInit(with request: URLRequest) -> Bool { true }
+    override static func canonicalRequest(for request: URLRequest) -> URLRequest { request }
 
     override func startLoading() {
         Self.requests.append(request)

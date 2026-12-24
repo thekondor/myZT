@@ -1,0 +1,25 @@
+included:
+  - Sources
+  - Tests
+  - Package.swift
+
+# Size and complexity rules are off for now: under --strict they would fail the build on
+# SelfTest.swift, AppModel.swift, PanelController.handleKey and the large test classes.
+# Turn them back on in a dedicated refactor change.
+disabled_rules:
+  - function_body_length
+  - cyclomatic_complexity
+  - type_body_length
+  - file_length
+  # House style: trailing comma when the closing bracket is on its own line, none when it closes
+  # inline. Neither trailing_comma mode expresses that (mandatory would force `),]`).
+  - trailing_comma
+
+# Short local names (nw, p, ok, fd) are an established idiom here.
+identifier_name:
+  min_length: 1
+
+line_length: 160
+
+large_tuple:
+  warning: 3

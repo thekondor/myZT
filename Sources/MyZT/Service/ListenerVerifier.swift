@@ -28,14 +28,16 @@ struct Listener: Equatable {
 /// without needing root. `lsof` shows nothing for sockets of other users, so it cannot be used.
 enum NetstatParser {
     // After the state column: rxbytes txbytes rhiwat shiwat `name:pid` then the 5-digit flags.
-    private static let owner = try! NSRegularExpression(
+    // swiftlint:disable:next force_try
+    private static let owner = try! NSRegularExpression( // literal pattern: a failure is a programmer error
         pattern: #"LISTEN\s+\d+\s+\d+\s+\d+\s+\d+\s+(.+?):(\d+)\s+[0-9a-fA-F]{5}\s"#)
 
     /// LISTEN rows whose local address ends in `.port`. Returns nil when such a row cannot be
     /// read, so the caller fails closed instead of treating "could not parse" as "nobody there".
     /// The output may contain non-UTF-8 bytes; they are replaced, not fatal.
     static func listeners(in output: Data, port: UInt16) -> [Listener]? {
-        let text = String(decoding: output, as: UTF8.self)
+        // swiftlint:disable:next optional_data_string_conversion
+        let text = String(decoding: output, as: UTF8.self) // lossy on purpose, see above
         var found: [Listener] = []
         for line in text.split(whereSeparator: \.isNewline) where line.contains("LISTEN") {
             let tokens = line.split(whereSeparator: { $0 == " " || $0 == "\t" })

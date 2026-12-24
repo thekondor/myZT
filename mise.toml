@@ -1,6 +1,28 @@
+[tools]
+"aqua:realm/SwiftLint" = "0.65.1"
+
+[tasks.lint]
+description = "SwiftLint (strict: warnings fail); build depends on it"
+run = "swiftlint lint --strict --quiet"
+
 [tasks.build]
-description = "Build the release binary"
-run = "swift build -c release"
+description = "Lint, then build the release binary (emits Swift const-values for App Intents metadata)"
+depends = ["lint"]
+run = '''
+set -euo pipefail
+# appintentsmetadataprocessor needs const-values; the protocols list must be a plain
+# JSON array (the toolchain's AppIntents.json object format is rejected as malformed).
+# --build-system native: the default swiftbuild engine ignores -const-gather-protocols-file
+# and uses a built-in list that omits EnumerableEntityQuery, so the inline-picker capability
+# never emits. native honors the manual list below.
+protocols="$(mktemp).json"
+printf '%s' '["AnyResolverProviding","AppEntity","AppEnum","AppExtension","AppIntent","AppIntentsPackage","AppShortcutProviding","AppShortcutsProvider","AppUnionValue","AppUnionValueCasesProviding","DynamicOptionsProvider","EntityQuery","EnumerableEntityQuery","ExtensionPointDefining","IntentValueQuery","Resolver","TransientEntity","_AssistantIntentsProvider","_GenerativeFunctionExtractable","_IntentValueRepresentable"]' > "$protocols"
+swift build -c release --build-system native \
+  -Xswiftc -emit-const-values-path -Xswiftc .build/MyZT.swiftconstvalues \
+  -Xswiftc -Xfrontend -Xswiftc -const-gather-protocols-file \
+  -Xswiftc -Xfrontend -Xswiftc "$protocols"
+rm -f "$protocols"
+'''
 
 [tasks.app]
 description = "Assemble myZT.app"
@@ -10,11 +32,43 @@ set -euo pipefail
 rm -rf myZT.app
 mkdir -p myZT.app/Contents/MacOS myZT.app/Contents/Resources myZT.app/Contents/Library/LaunchAgents
 cp .build/release/myZT myZT.app/Contents/MacOS/myZT
+# Strip local symbols from the shipped copy; the .build binary stays unstripped.
+strip -x myZT.app/Contents/MacOS/myZT
 cp Resources/Info.plist myZT.app/Contents/Info.plist
 cp Resources/AppIcon.icns myZT.app/Contents/Resources/AppIcon.icns
 cp Resources/xyz.kondor.myzt.login-item.plist myZT.app/Contents/Library/LaunchAgents/
 /usr/libexec/PlistBuddy -c "Set :CFBundleVersion $(git rev-parse --short HEAD 2>/dev/null || echo dev)" myZT.app/Contents/Info.plist
-codesign --force --deep -s - myZT.app
+# App Intents metadata: without it Shortcuts cannot discover the connect/disconnect actions.
+if processor="$(xcrun --find appintentsmetadataprocessor 2>/dev/null)"; then
+  sources_list="$(mktemp)"; const_list="$(mktemp)"
+  find Sources/MyZT -name '*.swift' > "$sources_list"
+  echo "$(pwd)/.build/MyZT.swiftconstvalues" > "$const_list"
+  "$processor" \
+    --output myZT.app/Contents/Resources \
+    --toolchain-dir "$(xcode-select -p)/Toolchains/XcodeDefault.xctoolchain" \
+    --module-name MyZT \
+    --sdk-root "$(xcrun --show-sdk-path)" \
+    --xcode-version "$(xcodebuild -version | awk '/Build/{print $3}')" \
+    --platform-family macOS \
+    --deployment-target 26.0 \
+    --target-triple "$(uname -m)-apple-macosx26.0" \
+    --source-file-list "$sources_list" \
+    --swift-const-vals-list "$const_list" \
+    --no-app-shortcuts-localization \
+    || echo "WARNING: App Intents metadata extraction FAILED — Shortcuts actions will be missing" >&2
+  rm -f "$sources_list" "$const_list"
+else
+  echo "WARNING: appintentsmetadataprocessor not found (needs Xcode) — Shortcuts actions will be missing" >&2
+fi
+# Shortcuts lists networks inline only for an app with a real Team ID: an ad-hoc signature
+# makes it open the panel instead. Sign with Developer ID + hardened runtime when an identity
+# is available; fall back to ad-hoc otherwise.
+if id="$(security find-identity -v -p codesigning | sed -n 's/.*"\(Developer ID Application:[^"]*\)".*/\1/p' | head -1)" && [ -n "$id" ]; then
+  codesign --force --deep --options runtime --timestamp \
+    --entitlements Resources/myZT.entitlements -s "$id" myZT.app
+else
+  codesign --force --deep -s - myZT.app
+fi
 '''
 
 [tasks.run]

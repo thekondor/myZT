@@ -260,8 +260,7 @@ actor ServiceClient {
         let (statusHTTP, statusData) = await httpGet("status")
         if statusHTTP == 200, let data = statusData,
             let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
-            let parsed = ZTStatus(json: obj)
-        {
+            let parsed = ZTStatus(json: obj) {
             newState.status = parsed
             online = true
         } else {
@@ -271,8 +270,7 @@ actor ServiceClient {
 
         let (netHTTP, netData) = await httpGet("network")
         if netHTTP == 200, let data = netData,
-            let arr = try? JSONSerialization.jsonObject(with: data) as? [[String: Any]]
-        {
+            let arr = try? JSONSerialization.jsonObject(with: data) as? [[String: Any]] {
             newState.networks = arr.compactMap { ZTNetwork(json: $0) }.sorted { $0.id < $1.id }
             online = true
         } else {
@@ -315,8 +313,7 @@ actor ServiceClient {
         if allowElevation { elevationAttempts += 1 }
         if let creds = TokenDiscovery.discover(
             paths: paths, elevator: elevator, allowElevation: allowElevation,
-            rejectedToken: rejectedToken)
-        {
+            rejectedToken: rejectedToken) {
             if creds.token != token || creds.port != port {
                 token = creds.token
                 port = creds.port
@@ -330,8 +327,7 @@ actor ServiceClient {
         guard let verifier = listenerVerifier else { return true }
         let check: ListenerCheck
         if let cached = listenerCache, cached.port == port,
-            Date().timeIntervalSince(cached.at) < listenerCacheSeconds
-        {
+            Date().timeIntervalSince(cached.at) < listenerCacheSeconds {
             check = cached.check
         } else {
             check = await verifier.verify(port: port)

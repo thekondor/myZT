@@ -166,7 +166,8 @@ final class ServiceClientTests: XCTestCase {
         await client.sync()
         await client.join("8286ac0e4c123456")
         let snap = await client.snapshot
-        XCTAssertTrue(StubURLProtocol.requests.isEmpty, "no request, so no token, may leave the app: \(StubURLProtocol.requests.map { "\($0.httpMethod ?? "?") \($0.url?.absoluteString ?? "")" })")
+        let sent = StubURLProtocol.requests.map { "\($0.httpMethod ?? "?") \($0.url?.absoluteString ?? "")" }
+        XCTAssertTrue(sent.isEmpty, "no request, so no token, may leave the app: \(sent)")
         XCTAssertFalse(snap.online)
         XCTAssertTrue(snap.checked)
         XCTAssertTrue(snap.listenerRefused)
